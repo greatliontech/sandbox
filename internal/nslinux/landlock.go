@@ -85,6 +85,17 @@ func LandlockScopesIPC(abi int) bool { return abi >= 6 }
 const landlockFileRights = unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE |
 	unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_TRUNCATE | unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
 
+// landlockRulesetAttr matches the Linux UAPI struct landlock_ruleset_attr
+// through ABI 6 (handled_access_fs, handled_access_net, scoped). Defined
+// locally rather than referencing unix.LandlockRulesetAttr because
+// golang.org/x/sys v0.49.0 renamed Access_fs/Access_net to
+// Handled_access_fs/Handled_access_net; the kernel UAPI layout is immutable.
+type landlockRulesetAttr struct {
+	handledAccessFS  uint64
+	handledAccessNet uint64
+	scoped           uint64
+}
+
 // LandlockRule allows Access beneath Path: a directory, or a file,
 // on which the directory-only rights are dropped at application —
 // what a file can be granted is what Access says of files.
@@ -108,12 +119,12 @@ func RestrictLandlock(abi int, rules []LandlockRule, denyTCP bool) error {
 	if abi < 1 {
 		return errors.New("landlock: no ABI to apply")
 	}
-	attr := unix.LandlockRulesetAttr{Access_fs: LandlockFS(abi)}
+	attr := landlockRulesetAttr{handledAccessFS: LandlockFS(abi)}
 	if denyTCP && abi >= 4 {
-		attr.Access_net = landlockNetv4
+		attr.handledAccessNet = landlockNetv4
 	}
 	if LandlockScopesIPC(abi) {
-		attr.Scoped = landlockScopedv6
+		attr.scoped = landlockScopedv6
 	}
 	runtime.LockOSThread() // no unlock: exec follows
 	fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
