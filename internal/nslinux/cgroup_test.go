@@ -637,7 +637,7 @@ func TestCreateVacatesDelegatedParent(t *testing.T) {
 	}
 	probe, err := h.Create("test-vacate-probe-"+strconv.Itoa(os.Getpid()), []string{"memory", "pids"})
 	if errors.Is(err, ErrNoAncestryBase) {
-		testdemand.Live(t, "SANDBOX_TEST_REQUIRE_CGROUPS", "cgroup placement is unavailable here")
+		testdemand.Live(t, "SANDBOX_TEST_REQUIRE_CGROUPS", "cgroup placement is unavailable here: "+err.Error())
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -1143,6 +1143,311 @@ func TestCgroupPathContainment(t *testing.T) {
 		}
 		if want := filepath.Join(root, "s1"); cg.Dir != want {
 			t.Fatalf("cg.Dir = %q, want %q", cg.Dir, want)
+		}
+	})
+}
+
+func TestEnableControllersRetriesTransientEBUSY(t *testing.T) {
+	noSleep := func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
+	t.Run("retries vacate on transient post-vacate EBUSY until write succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writes := 0
+		vacates := 0
+		sleeps := 0
+		err := enableControllersWith(context.Background(), dir, []string{"memory", "pids"},
+			func(path, value string) error {
+				writes++
+				if writes <= 3 {
+					return unix.EBUSY
+				}
+				return writeExistingFile(path, value)
+			},
+			func(context.Context, string) error {
+				vacates++
+				return nil
+			},
+			func(ctx context.Context, _ time.Duration) error {
+				sleeps++
+				return ctx.Err()
+			},
+		)
+		if err != nil {
+			t.Fatalf("enableControllersWith: %v", err)
+		}
+		if writes != 4 || vacates != 3 || sleeps != 2 {
+			t.Fatalf("writes=%d vacates=%d sleeps=%d, want 4 writes, 3 vacates, 2 sleeps", writes, vacates, sleeps)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "cgroup.subtree_control"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "+memory +pids" {
+			t.Fatalf("subtree_control = %q, want %q", got, "+memory +pids")
+		}
+	})
+
+	t.Run("observes controllers enabled concurrently by a sibling", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writes := 0
+		err := enableControllersWith(context.Background(), dir, []string{"memory", "pids"},
+			func(path, value string) error {
+				writes++
+				if writes == 2 {
+					// Simulate a concurrent sibling enabling both controllers.
+					subtreeControl(t, dir, "memory pids\n")
+				}
+				return unix.EBUSY
+			},
+			func(context.Context, string) error { return nil },
+			noSleep,
+		)
+		if err != nil {
+			t.Fatalf("enableControllersWith: %v", err)
+		}
+		if writes != 2 {
+			t.Fatalf("writes = %d, want 2", writes)
+		}
+	})
+
+	t.Run("narrows missing controllers when a sibling enables a subset", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var seen []string
+		err := enableControllersWith(context.Background(), dir, []string{"memory", "pids"},
+			func(path, value string) error {
+				seen = append(seen, value)
+				switch len(seen) {
+				case 1:
+					return unix.EBUSY
+				case 2:
+					subtreeControl(t, dir, "memory\n")
+					return unix.EBUSY
+				default:
+					return writeExistingFile(path, value)
+				}
+			},
+			func(context.Context, string) error { return nil },
+			noSleep,
+		)
+		if err != nil {
+			t.Fatalf("enableControllersWith: %v", err)
+		}
+		if len(seen) != 3 || seen[0] != "+memory +pids" || seen[1] != "+memory +pids" || seen[2] != "+pids" {
+			t.Fatalf("write sequence = %q, want [+memory +pids, +memory +pids, +pids]", seen)
+		}
+	})
+
+	t.Run("non-EBUSY error on retry exits immediately", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writes := 0
+		vacates := 0
+		err := enableControllersWith(context.Background(), dir, []string{"memory", "pids"},
+			func(string, string) error {
+				writes++
+				if writes == 1 {
+					return unix.EBUSY
+				}
+				return unix.EOPNOTSUPP
+			},
+			func(context.Context, string) error {
+				vacates++
+				return nil
+			},
+			noSleep,
+		)
+		if !errors.Is(err, unix.EOPNOTSUPP) {
+			t.Fatalf("err = %v, want EOPNOTSUPP", err)
+		}
+		if writes != 2 || vacates != 1 {
+			t.Fatalf("writes=%d vacates=%d, want 2 writes and 1 vacate", writes, vacates)
+		}
+	})
+
+	t.Run("vacate error aborts immediately and preserves EBUSY and cause", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writes := 0
+		vacates := 0
+		err := enableControllersWith(context.Background(), dir, []string{"memory", "pids"},
+			func(string, string) error {
+				writes++
+				return unix.EBUSY
+			},
+			func(context.Context, string) error {
+				vacates++
+				return errors.New("move failed")
+			},
+			noSleep,
+		)
+		if !errors.Is(err, unix.EBUSY) || !strings.Contains(err.Error(), "move failed") {
+			t.Fatalf("err = %v, want EBUSY wrapping vacate cause", err)
+		}
+		if writes != 1 || vacates != 1 {
+			t.Fatalf("writes=%d vacates=%d, want 1 write and 1 vacate", writes, vacates)
+		}
+	})
+
+	t.Run("honors context cancellation during backoff", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		vacates := 0
+		err := enableControllersWith(ctx, dir, []string{"memory", "pids"},
+			func(string, string) error { return unix.EBUSY },
+			func(context.Context, string) error {
+				vacates++
+				cancel()
+				return nil
+			},
+			sleepContext,
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if vacates != 1 {
+			t.Fatalf("vacates = %d, want 1", vacates)
+		}
+	})
+
+	t.Run("persistent EBUSY fails boundedly", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writes := 0
+		vacates := 0
+		err := enableControllersWith(context.Background(), dir, []string{"memory", "pids"},
+			func(string, string) error {
+				writes++
+				return unix.EBUSY
+			},
+			func(context.Context, string) error {
+				vacates++
+				return nil
+			},
+			noSleep,
+		)
+		if !errors.Is(err, unix.EBUSY) {
+			t.Fatalf("err = %v, want EBUSY", err)
+		}
+		if writes != maxEnableControllersRetries+1 || vacates != maxEnableControllersRetries {
+			t.Fatalf("writes=%d vacates=%d, want %d writes and %d vacates", writes, vacates, maxEnableControllersRetries+1, maxEnableControllersRetries)
+		}
+	})
+
+	t.Run("unavailable controller fails without vacating", func(t *testing.T) {
+		dir := t.TempDir()
+		subtreeControl(t, dir, "")
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("memory\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		vacates := 0
+		err := enableControllersWith(context.Background(), dir, []string{"memory", "pids"},
+			func(string, string) error { return unix.EBUSY },
+			func(context.Context, string) error {
+				vacates++
+				return nil
+			},
+			noSleep,
+		)
+		if !errors.Is(err, unix.ENOENT) {
+			t.Fatalf("err = %v, want ENOENT", err)
+		}
+		if vacates != 0 {
+			t.Fatalf("vacates = %d, want 0", vacates)
+		}
+	})
+}
+
+func TestVacateBacksOffOnExitingESRCH(t *testing.T) {
+	t.Run("zero sleep on clean single-pass migration", func(t *testing.T) {
+		pass := 0
+		sleeps := 0
+		err := vacateWith(context.Background(), "/cg", "/cg/.supervisor",
+			func(string) ([]int, error) {
+				pass++
+				if pass == 1 {
+					return []int{101, 102}, nil
+				}
+				return nil, nil
+			},
+			func(string, string) error { return nil },
+			func(ctx context.Context, _ time.Duration) error {
+				sleeps++
+				return ctx.Err()
+			},
+		)
+		if err != nil {
+			t.Fatalf("vacateWith: %v", err)
+		}
+		if sleeps != 0 {
+			t.Fatalf("sleeps = %d, want 0 on clean pass", sleeps)
+		}
+	})
+
+	t.Run("backs off while PF_EXITING process returns ESRCH until it exits cgroup", func(t *testing.T) {
+		pass := 0
+		sleeps := 0
+		err := vacateWith(context.Background(), "/cg", "/cg/.supervisor",
+			func(string) ([]int, error) {
+				pass++
+				if pass <= 3 {
+					return []int{999}, nil
+				}
+				return nil, nil
+			},
+			func(string, string) error { return unix.ESRCH },
+			func(ctx context.Context, d time.Duration) error {
+				if d <= 0 {
+					t.Errorf("sleep duration = %v, want > 0", d)
+				}
+				sleeps++
+				return ctx.Err()
+			},
+		)
+		if err != nil {
+			t.Fatalf("vacateWith: %v", err)
+		}
+		if sleeps != 3 || pass != 4 {
+			t.Fatalf("sleeps=%d pass=%d, want 3 sleeps and 4 passes", sleeps, pass)
+		}
+	})
+
+	t.Run("honors context cancellation during ESRCH backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		err := vacateWith(ctx, "/cg", "/cg/.supervisor",
+			func(string) ([]int, error) { return []int{999}, nil },
+			func(string, string) error {
+				cancel()
+				return unix.ESRCH
+			},
+			sleepContext,
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 	})
 }

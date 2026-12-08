@@ -220,7 +220,7 @@ func (h *Hierarchy) CreateContext(ctx context.Context, name string, controllers 
 			return nil, fmt.Errorf("cgroup: create %s: %w", child, err)
 		}
 		if err == nil {
-			cerr := enableControllers(dir, controllers)
+			cerr := enableControllers(ctx, dir, controllers)
 			if cerr == nil {
 				return &Cgroup{Dir: child}, nil
 			}
@@ -228,6 +228,9 @@ func (h *Hierarchy) CreateContext(ctx context.Context, name string, controllers 
 			// anomaly, not a candidate to walk past.
 			if rerr := os.Remove(child); rerr != nil {
 				return nil, fmt.Errorf("cgroup: abandon %s: %w", child, errors.Join(cerr, rerr))
+			}
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("cgroup: create %s: %w", name, ctx.Err())
 			}
 			err = cerr
 		}
@@ -456,6 +459,12 @@ func querySystemdUnitLive(ctx context.Context, userManager bool, unit string) (S
 	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	out, err := cmd.Output()
 	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			if stderr := strings.TrimSpace(string(ee.Stderr)); stderr != "" {
+				return SystemdUnitProps{}, fmt.Errorf("%w: %s", err, stderr)
+			}
+		}
 		return SystemdUnitProps{}, err
 	}
 	return parseSystemdShow(out), nil
@@ -516,6 +525,25 @@ func withDomain(controllers []string) []string {
 	return append([]string{"memory"}, controllers...)
 }
 
+const (
+	maxEnableControllersRetries = 50
+	maxVacateAttempts           = 100
+)
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // enableControllers ensures each named controller is listed in dir's
 // cgroup.subtree_control, enabling the missing ones in one write.
 // One write, deliberately: enabling only thread-capable controllers
@@ -525,14 +553,19 @@ func withDomain(controllers []string) []string {
 // whose subtree_control is not writable still serves when its state
 // is already right. A refusal with EBUSY — dir holds member
 // processes, which cgroup v2 forbids beside child controllers —
-// vacates dir into its supervisor leaf and asks once more: the
-// delegation pattern for a cgroup that holds its own delegatee (a
-// systemd scope, a container's namespace root).
-func enableControllers(dir string, controllers []string) error {
-	ctlPath := filepath.Join(dir, "cgroup.subtree_control")
+// vacates dir into its supervisor leaf and retries boundedly while
+// honoring ctx so a sibling process forking or exiting mid-vacate
+// settles instead of causing a spurious fallback: the delegation
+// pattern for a cgroup that holds its own delegatee (a systemd scope,
+// a container's namespace root).
+func enableControllers(ctx context.Context, dir string, controllers []string) error {
+	return enableControllersWith(ctx, dir, controllers, writeExistingFile, vacateContext, sleepContext)
+}
+
+func missingControllers(ctlPath string, controllers []string) ([]string, error) {
 	data, err := os.ReadFile(ctlPath)
 	if err != nil {
-		return fmt.Errorf("cgroup: read subtree_control: %w", err)
+		return nil, fmt.Errorf("cgroup: read subtree_control: %w", err)
 	}
 	enabled := strings.Fields(string(data))
 	var missing []string
@@ -541,20 +574,60 @@ func enableControllers(dir string, controllers []string) error {
 			missing = append(missing, "+"+c)
 		}
 	}
+	return missing, nil
+}
+
+func enableControllersWith(
+	ctx context.Context,
+	dir string,
+	controllers []string,
+	writeFn func(path, value string) error,
+	vacateFn func(ctx context.Context, dir string) error,
+	sleepFn func(ctx context.Context, d time.Duration) error,
+) error {
+	ctlPath := filepath.Join(dir, "cgroup.subtree_control")
+	missing, err := missingControllers(ctlPath, controllers)
+	if err != nil {
+		return err
+	}
 	if len(missing) == 0 {
 		return nil
 	}
-	err = writeExistingFile(ctlPath, strings.Join(missing, " "))
+	err = writeFn(ctlPath, strings.Join(missing, " "))
 	if errors.Is(err, unix.EBUSY) {
 		// Verify every requested controller is actually available in dir
 		// before vacating member processes into .supervisor.
 		if aerr := checkControllersAvailable(dir, controllers); aerr != nil {
 			return fmt.Errorf("cgroup: enable controllers %v in %s: %w", controllers, dir, aerr)
 		}
-		if verr := vacate(dir); verr != nil {
-			return fmt.Errorf("cgroup: enable controllers %v in %s: %w (vacating it: %v)", controllers, dir, err, verr)
+		delay := time.Millisecond
+		for attempt := 0; attempt < maxEnableControllersRetries; attempt++ {
+			if verr := vacateFn(ctx, dir); verr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("cgroup: enable controllers %v in %s: %w (vacating it: %v)", controllers, dir, err, verr)
+			}
+			err = writeFn(ctlPath, strings.Join(missing, " "))
+			if !errors.Is(err, unix.EBUSY) {
+				break
+			}
+			rem, rerr := missingControllers(ctlPath, controllers)
+			if rerr == nil {
+				if len(rem) == 0 {
+					return nil
+				}
+				missing = rem
+			}
+			if attempt+1 < maxEnableControllersRetries {
+				if serr := sleepFn(ctx, delay); serr != nil {
+					return serr
+				}
+				if delay < 10*time.Millisecond {
+					delay = min(delay*2, 10*time.Millisecond)
+				}
+			}
 		}
-		err = writeExistingFile(ctlPath, strings.Join(missing, " "))
 	}
 	if err != nil {
 		return fmt.Errorf("cgroup: enable controllers %v in %s: %w", controllers, dir, err)
@@ -584,33 +657,66 @@ func checkControllersAvailable(dir string, controllers []string) error {
 // processes move into.
 const supervisorLeaf = ".supervisor"
 
-// vacate moves every member process of dir into a leaf child so that
+// vacateContext moves every member process of dir into a leaf child so that
 // controllers can be enabled for dir's children. Every member, not
 // only this process: a namespace root holds a container's init beside
 // us and a delegated scope may hold our parent. Membership is live —
-// a member may exit between the listing and its move (ESRCH: gone,
-// not an error) and forks may arrive — so the listing is re-read
-// until it comes back empty, bounded so a cgroup gaining members
-// faster than they move reports that rather than spinning. Kernel
-// precondition: write access to dir and the leaf's cgroup.procs (the
-// delegation the caller already holds).
-func vacate(dir string) error {
+// a member may exit between the listing and its move (ESRCH: gone or
+// PF_EXITING on its way through exit_mm before cgroup_exit) and forks
+// may arrive — so the listing is re-read until it comes back empty,
+// backing off briefly on ESRCH or repeated passes so exiting tasks
+// finish leaving the cgroup without tight-spinning out the attempt
+// budget. Kernel precondition: write access to dir and the leaf's
+// cgroup.procs (the delegation the caller already holds).
+func vacateContext(ctx context.Context, dir string) error {
 	leaf := filepath.Join(dir, supervisorLeaf)
 	if err := os.MkdirAll(leaf, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", leaf, err)
 	}
-	for attempt := 0; attempt < 100; attempt++ {
-		pids, err := procsAt(dir)
+	return vacateWith(ctx, dir, leaf, procsAt, writeExistingFile, sleepContext)
+}
+
+func vacateWith(
+	ctx context.Context,
+	dir, leaf string,
+	procsFn func(dir string) ([]int, error),
+	writeFn func(path, value string) error,
+	sleepFn func(ctx context.Context, d time.Duration) error,
+) error {
+	leafProcs := filepath.Join(leaf, "cgroup.procs")
+	delay := 500 * time.Microsecond
+	for attempt := 0; attempt < maxVacateAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pids, err := procsFn(dir)
 		if err != nil {
 			return err
 		}
 		if len(pids) == 0 {
 			return nil
 		}
+		sawESRCH := false
 		for _, pid := range pids {
-			err := writeExistingFile(filepath.Join(leaf, "cgroup.procs"), strconv.Itoa(pid))
-			if err != nil && !errors.Is(err, unix.ESRCH) {
+			err := writeFn(leafProcs, strconv.Itoa(pid))
+			if errors.Is(err, unix.ESRCH) {
+				sawESRCH = true
+				continue
+			}
+			if err != nil {
 				return fmt.Errorf("move process %d out of %s: %w", pid, dir, err)
+			}
+		}
+		// Keep the uncontended path zero-sleep when pass 0 moved every
+		// listed PID cleanly, and back off only when an exiting task
+		// returned ESRCH (PF_EXITING awaiting cgroup_exit) or a later pass
+		// still observes stragglers.
+		if (sawESRCH || attempt > 0) && attempt+1 < maxVacateAttempts {
+			if serr := sleepFn(ctx, delay); serr != nil {
+				return serr
+			}
+			if delay < 10*time.Millisecond {
+				delay = min(delay*2, 10*time.Millisecond)
 			}
 		}
 	}
