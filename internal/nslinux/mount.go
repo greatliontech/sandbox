@@ -111,6 +111,12 @@ func RemountReadOnlyTree(path, mountinfo string) error {
 	if err := unix.Mount(path, path, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 		return fmt.Errorf("read-only %s: self-bind: %w", path, err)
 	}
+	return RemountReadOnlyBoundTree(path, mountinfo)
+}
+
+// RemountReadOnlyBoundTree makes an already bind-mounted subtree at
+// canonical path read-only without adding a redundant self-bind.
+func RemountReadOnlyBoundTree(path, mountinfo string) error {
 	info, err := os.ReadFile(mountinfo)
 	if err != nil {
 		return fmt.Errorf("read-only %s: %w", path, err)
@@ -237,9 +243,14 @@ func (m *Mounts) At(p string) (*Mount, error) {
 	return &m.recs[i], nil
 }
 
+// Error is a constant sentinel error returned by nslinux.
+type Error string
+
+func (e Error) Error() string { return string(e) }
+
 // ErrUnlisted is the kernel naming, for a path, a mount the listing
 // read for the resolution lacks.
-var ErrUnlisted = errors.New("reaches a mount not in the listing")
+const ErrUnlisted Error = "reaches a mount not in the listing"
 
 // Beneath lists the mounts strictly beneath the canonical directory
 // dir that their own mount points reach — a mount covered by another
@@ -274,7 +285,6 @@ func (m *Mounts) Beneath(dir string) (visible, unread []Mount) {
 // itself included. Parent ids are the kernel's own word on where a
 // mount hangs, moves included, so no path need be walked.
 func (m *Mounts) Covers(o Mount, p string) bool {
-	chain := []Mount{o} // o first, then each ancestor
 	below := map[int]Mount{}
 	seen := map[int]bool{o.ID: true}
 	for r := o; ; {
@@ -285,7 +295,6 @@ func (m *Mounts) Covers(o Mount, p string) bool {
 		seen[r.Parent] = true
 		below[r.Parent] = r
 		r = m.recs[i]
-		chain = append(chain, r)
 	}
 	for _, c := range m.recs {
 		if seen[c.ID] {
@@ -313,16 +322,17 @@ func (m *Mounts) Covers(o Mount, p string) bool {
 // descends reports whether r lies under the mount with id ancestor
 // in the tree by parent ids.
 func (m *Mounts) descends(r Mount, ancestor int) bool {
-	seen := map[int]bool{}
-	for r.ID != ancestor {
+	for steps := 0; steps < len(m.recs); steps++ {
+		if r.ID == ancestor {
+			return true
+		}
 		i, ok := m.index[r.Parent]
-		if !ok || seen[r.ID] {
+		if !ok {
 			return false
 		}
-		seen[r.ID] = true
 		r = m.recs[i]
 	}
-	return true
+	return r.ID == ancestor
 }
 
 // subtree lists the mount at path, where the mount path reaches is

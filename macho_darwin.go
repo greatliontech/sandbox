@@ -8,14 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"runtime"
+	"slices"
 	"strings"
 )
-
-// substrate names the platform's execution substrate as Apple's
-// system.sb admits it: the libraries every process on the platform
-// maps, which an entrypoint may link against from inside a Root.
-var substrate = []string{"/usr/lib/", "/System/Library/"}
 
 // checkMachO holds an entrypoint under a Root to what the OS row can
 // load without the image-absolute layout it does not present (docs/
@@ -106,19 +103,19 @@ func loadPath(f *macho.File, l macho.Load) (name, what string, ok bool) {
 }
 
 // imageRelative reports whether a library or run path resolves
-// relative to the image or within the platform's substrate.
+// relative to the image or within the platform's substrate
+// (/usr/lib/ or /System/Library/, as Apple's system.sb admits).
 func imageRelative(p string) bool {
 	for _, prefix := range []string{"@executable_path", "@loader_path", "@rpath"} {
-		if strings.HasPrefix(p, prefix) {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}
 	}
-	for _, prefix := range substrate {
-		if strings.HasPrefix(p, prefix) {
-			return true
-		}
+	if slices.Contains(strings.Split(p, "/"), "..") {
+		return false
 	}
-	return false
+	clean := path.Clean(p)
+	return strings.HasPrefix(clean, "/usr/lib/") || strings.HasPrefix(clean, "/System/Library/")
 }
 
 // openNative opens the Mach-O image for this machine — the machine
@@ -126,8 +123,13 @@ func imageRelative(p string) bool {
 // the file: the file itself, or the matching slice of a universal
 // image, whose closer is the universal file's.
 func openNative(path string) (*macho.File, io.Closer, error) {
-	want, ok := map[string]macho.Cpu{"arm64": macho.CpuArm64, "amd64": macho.CpuAmd64}[runtime.GOARCH]
-	if !ok {
+	var want macho.Cpu
+	switch runtime.GOARCH {
+	case "arm64":
+		want = macho.CpuArm64
+	case "amd64":
+		want = macho.CpuAmd64
+	default:
 		return nil, nil, fmt.Errorf("the native machine on %s is unknown to this row", runtime.GOARCH)
 	}
 	if fat, err := macho.OpenFat(path); err == nil {

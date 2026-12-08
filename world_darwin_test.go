@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -40,3 +41,6 @@ func TestAutomountMarked(t *testing.T) {
 		t.Error("untriggered: want the automount point alone")
 	}
 }
+
+func specOf(sb Sandbox) Spec     { return sb.(*darwinSandbox).spec }
+func sampleTransientProbeErr() error { return syscall.EMFILE }

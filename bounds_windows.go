@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -54,6 +55,9 @@ const (
 	jobMsgJobMemoryLimit     = 10
 
 	jobObjectAssociateCompletionPort = 7
+
+	jobKeyEvent uintptr = 1
+	jobKeyHalt  uintptr = 2
 )
 
 type jobAssociateCompletionPort struct {
@@ -70,6 +74,12 @@ type jobBasicAccounting struct {
 func newBounds(l Limits) (*bounds, error) {
 	if l.MemoryBytes > math.MaxUint32 && unsafe.Sizeof(uintptr(0)) == 4 {
 		return nil, fmt.Errorf("%w: a memory bound of %d bytes exceeds what this platform's word holds", ErrUndeliverable, l.MemoryBytes)
+	}
+	if err := checkCPUSeconds(l.CPUSeconds); err != nil {
+		return nil, err
+	}
+	if l.MaxProcs > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: MaxProcs %d exceeds maximum representable bound (%d)", ErrUndeliverable, l.MaxProcs, uint32(math.MaxUint32))
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -99,7 +109,7 @@ func newBounds(l Limits) (*bounds, error) {
 		windows.CloseHandle(job)
 		return nil, fmt.Errorf("sandbox: job completion port: %w", err)
 	}
-	assoc := jobAssociateCompletionPort{CompletionKey: 1, CompletionPort: port}
+	assoc := jobAssociateCompletionPort{CompletionKey: jobKeyEvent, CompletionPort: port}
 	if _, err := windows.SetInformationJobObject(job, jobObjectAssociateCompletionPort, uintptr(unsafe.Pointer(&assoc)), uint32(unsafe.Sizeof(assoc))); err != nil {
 		windows.CloseHandle(port)
 		windows.CloseHandle(job)
@@ -147,6 +157,7 @@ func (b *bounds) start() {
 // bound's.
 func (b *bounds) messages() {
 	defer close(b.done)
+	draining := false
 	for {
 		var msg uint32
 		var key uintptr
@@ -157,18 +168,27 @@ func (b *bounds) messages() {
 		if port == 0 {
 			return
 		}
-		err := windows.GetQueuedCompletionStatus(port, &msg, &key, &ov, 100)
-		stopped := false
-		select {
-		case <-b.stop:
-			stopped = true
-		default:
+		timeout := uint32(windows.INFINITE)
+		if draining {
+			timeout = 0
 		}
+		err := windows.GetQueuedCompletionStatus(port, &msg, &key, &ov, timeout)
 		if err != nil {
-			if stopped {
-				return // the port drained
+			if draining || !errors.Is(err, windows.WAIT_TIMEOUT) {
+				return
 			}
-			continue // the wait timed out
+			select {
+			case <-b.stop:
+				return
+			default:
+				continue
+			}
+		}
+		if key == jobKeyHalt {
+			// Halt signal received: drain any already-queued packets
+			// with zero timeout and exit immediately.
+			draining = true
+			continue
 		}
 		b.mu.Lock()
 		switch msg {
@@ -295,6 +315,28 @@ func (b *bounds) halt() {
 	case <-b.stop:
 	default:
 		close(b.stop)
+		b.mu.Lock()
+		port := b.port
+		b.mu.Unlock()
+		if port != 0 {
+			var postErr error
+			for attempt := 0; attempt < 3; attempt++ {
+				if postErr = windows.PostQueuedCompletionStatus(port, 0, jobKeyHalt, nil); postErr == nil {
+					break
+				}
+			}
+			if postErr != nil {
+				// Guaranteed unblock if kernel pool pressure prevents posting
+				// a wake packet: closing the completion port causes
+				// GetQueuedCompletionStatus to return ERROR_ABANDONED_WAIT_0.
+				b.mu.Lock()
+				if b.port != 0 {
+					windows.CloseHandle(b.port)
+					b.port = 0
+				}
+				b.mu.Unlock()
+			}
+		}
 	}
 	<-b.done
 	if b.watchDone != nil {

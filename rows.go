@@ -2,7 +2,25 @@
 
 package sandbox
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+	"time"
+)
+
+// maxCPUSeconds is the largest Limits.CPUSeconds representable as a
+// positive time.Duration (and, on Windows, as a Job Object 100ns tick
+// count without int64 overflow).
+const maxCPUSeconds uint64 = math.MaxInt64 / uint64(time.Second)
+
+// checkCPUSeconds refuses a CPUSeconds bound that would overflow
+// time.Duration or native tick counts.
+func checkCPUSeconds(cpu uint64) error {
+	if cpu > maxCPUSeconds {
+		return fmt.Errorf("%w: CPUSeconds %d exceeds maximum representable bound (%d)", ErrUndeliverable, cpu, maxCPUSeconds)
+	}
+	return nil
+}
 
 // minimalRefuses names the intent the Minimal row cannot deliver on
 // any platform: its mechanism set is bounds alone, so it refuses

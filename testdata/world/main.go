@@ -85,6 +85,14 @@ func main() {
 	case "sleep":
 		time.Sleep(5 * time.Minute)
 		return
+	case "nofile":
+		var rl syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
+			fmt.Printf("nofile-err=%v\n", err)
+			return
+		}
+		fmt.Printf("nofile=%d/%d\n", rl.Cur, rl.Max)
+		return
 	}
 	ro, rw, run, tree, abstract := arg(1), arg(2), arg(3), arg(4), arg(5)
 

@@ -81,7 +81,8 @@ func statInTree(root, p string) (os.FileInfo, string, error) {
 	// directory resolved so far. The stated path is walked as written:
 	// a lexical clean-up would apply ".." before the symlink it
 	// follows, which is not what the kernel does.
-	rest := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	mustDir := strings.HasSuffix(p, "/") && p != "/"
+	rest := strings.Split(strings.Trim(p, "/"), "/")
 	cur := "/"
 	for len(rest) > 0 {
 		seg := rest[0]
@@ -100,6 +101,9 @@ func statInTree(root, p string) (os.FileInfo, string, error) {
 		}
 		if fi.Mode()&os.ModeSymlink == 0 {
 			if len(rest) == 0 {
+				if mustDir && !fi.IsDir() {
+					return nil, "", &os.PathError{Op: "stat", Path: p, Err: syscall.ENOTDIR}
+				}
 				return fi, next, nil
 			}
 			if !fi.IsDir() {
@@ -116,6 +120,9 @@ func statInTree(root, p string) (os.FileInfo, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
+		if strings.HasSuffix(target, "/") && len(rest) == 0 {
+			mustDir = true
+		}
 		// The link's target is cleaned only of its spelling (trailing
 		// slashes); its own ".." components are walked like any other.
 		targetSegs := strings.Split(strings.Trim(target, "/"), "/")
@@ -125,5 +132,8 @@ func statInTree(root, p string) (os.FileInfo, string, error) {
 		rest = append(targetSegs, rest...)
 	}
 	fi, err := os.Lstat(filepath.Join(root, cur))
+	if err == nil && mustDir && !fi.IsDir() {
+		return nil, "", &os.PathError{Op: "stat", Path: p, Err: syscall.ENOTDIR}
+	}
 	return fi, cur, err
 }

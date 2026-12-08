@@ -854,7 +854,7 @@ func TestForeignABICallKilled(t *testing.T) {
 // 64-bit tables lack the time64 spellings).
 func TestPolicyNamesResolve(t *testing.T) {
 	tables := []*arch.Info{arch.X86_64, arch.AARCH64, arch.I386, arch.ARM}
-	for _, group := range strongDenied {
+	for _, group := range strongDenied() {
 		for _, name := range group {
 			found := false
 			for _, tb := range tables {
@@ -1396,7 +1396,7 @@ func TestSelectBounds(t *testing.T) {
 		t.Fatalf("no limits: %+v %v", b, err)
 	}
 	b, err = selectBounds(context.Background(), Limits{CPUSeconds: 5, MaxFiles: 7}, none)
-	if err != nil || b.accounting != AccountingRlimits || len(b.rlimits) != 2 || b.cgroup != nil {
+	if err != nil || b.accounting != AccountingRlimits || len(b.rlimits) != 1 || b.rlimits[0].Resource != unix.RLIMIT_CPU || len(b.late) != 1 || b.late[0].Resource != unix.RLIMIT_NOFILE || b.late[0].Cur != 7 || b.cgroup != nil {
 		t.Fatalf("rlimit-shaped limits: %+v %v", b, err)
 	}
 	b, err = selectBounds(context.Background(), Limits{MemoryBytes: 1 << 20, MaxProcs: 3, CPUSeconds: 5}, none)
@@ -1518,15 +1518,15 @@ func TestSelectRow(t *testing.T) {
 		want    row
 		below   []string
 	}{
-		{hostFacts{}, false, strongRow, nil},
-		{hostFacts{netns: net}, false, osRow, []string{net.Error()}},
-		{hostFacts{netns: net, landlock: ll}, false, minimalRow, []string{net.Error(), ll.Error()}},
-		{hostFacts{netns: net}, true, strongRow, nil},
-		{hostFacts{namespaces: ns, netns: net}, true, osRow, []string{ns.Error()}},
-		{hostFacts{namespaces: ns, netns: net, landlock: ll}, true, minimalRow, []string{ns.Error(), ll.Error()}},
-		{hostFacts{seccompKill: sk}, true, minimalRow, []string{sk.Error()}},
-		{hostFacts{namespaces: ns, netns: net, seccompKill: sk}, false, minimalRow, []string{ns.Error(), sk.Error()}},
-		{hostFacts{namespaces: ns, netns: net, seccompKill: sk, landlock: ll}, false, minimalRow, []string{ns.Error(), sk.Error(), ll.Error()}},
+		{hostFacts{}, false, strongRow(), nil},
+		{hostFacts{netns: net}, false, osRow(), []string{net.Error()}},
+		{hostFacts{netns: net, landlock: ll}, false, minimalRow(), []string{net.Error(), ll.Error()}},
+		{hostFacts{netns: net}, true, strongRow(), nil},
+		{hostFacts{namespaces: ns, netns: net}, true, osRow(), []string{ns.Error()}},
+		{hostFacts{namespaces: ns, netns: net, landlock: ll}, true, minimalRow(), []string{ns.Error(), ll.Error()}},
+		{hostFacts{seccompKill: sk}, true, minimalRow(), []string{sk.Error()}},
+		{hostFacts{namespaces: ns, netns: net, seccompKill: sk}, false, minimalRow(), []string{ns.Error(), sk.Error()}},
+		{hostFacts{namespaces: ns, netns: net, seccompKill: sk, landlock: ll}, false, minimalRow(), []string{ns.Error(), sk.Error(), ll.Error()}},
 	}
 	for _, c := range cases {
 		got, below := selectRow(c.facts, c.network)
@@ -1781,12 +1781,12 @@ func TestKillRunGuardsReapedLeader(t *testing.T) {
 	}
 	reaped.Process.Kill()
 	reaped.Wait()
-	if err := killRun(minimalRow, bounds{}, reaped.Process); !errors.Is(err, os.ErrProcessDone) {
+	if err := killRun(minimalRow(), bounds{}, reaped.Process); !errors.Is(err, os.ErrProcessDone) {
 		t.Fatalf("a reaped leader: %v, want ErrProcessDone", err)
 	}
 	// A cgroup kill that failed is the error, even beside a process
 	// that is gone: exec ignores a Cancel that says ErrProcessDone.
-	err := killRun(minimalRow, bounds{cgroup: &nslinux.Cgroup{Dir: "/nonexistent-cgroup-for-this-test"}}, reaped.Process)
+	err := killRun(minimalRow(), bounds{cgroup: &nslinux.Cgroup{Dir: "/nonexistent-cgroup-for-this-test"}}, reaped.Process)
 	if err == nil || errors.Is(err, os.ErrProcessDone) || !strings.Contains(err.Error(), "nonexistent-cgroup") {
 		t.Fatalf("a failed cgroup kill beside a reaped leader: %v", err)
 	}
@@ -1795,7 +1795,7 @@ func TestKillRunGuardsReapedLeader(t *testing.T) {
 	if err := live.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if err := killRun(minimalRow, bounds{}, live.Process); err != nil {
+	if err := killRun(minimalRow(), bounds{}, live.Process); err != nil {
 		t.Fatalf("a live leader: %v", err)
 	}
 	if err := live.Wait(); err == nil || !strings.Contains(err.Error(), "killed") {
@@ -1824,7 +1824,7 @@ func TestStartFailureClasses(t *testing.T) {
 		{initGarbled, "", nil, nil, []error{ErrUndeliverable}, "unreadable init status"},
 	}
 	for _, c := range cases {
-		err := startFailure(strongRow.tier, c.outcome, c.reason, []byte("junk"), c.ctxErr, errors.New("exit status 127"))
+		err := startFailure(strongRow().tier, c.outcome, c.reason, []byte("junk"), c.ctxErr, errors.New("exit status 127"))
 		if c.is != nil && !errors.Is(err, c.is) {
 			t.Errorf("%v: %v is not %v", c.outcome, err, c.is)
 		}
@@ -1867,7 +1867,7 @@ func TestInitReportsApplicationFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attr := sysProcAttr(strongRow, false)
+	attr := sysProcAttr(strongRow(), false)
 	status := runInitProtocol(t, initConfig{initCommon: initCommon{Row: Strong.String(), Cmd: "/world", Env: []string{}}, Root: filepath.Join(tree, "etc", "tree-marker")}, attr)
 	if outcome, reason := classifyStatus(status); outcome != initApplyFailed || !strings.Contains(reason, "pivot") {
 		t.Fatalf("a pivot onto a file reported as %v %q (status %q)", outcome, reason, status)
@@ -1884,7 +1884,7 @@ func TestInitReportsApplicationFailure(t *testing.T) {
 	if outcome, reason := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "chdir") {
 		t.Fatalf("an unenterable workdir reported as %v %q (status %q)", outcome, reason, status)
 	}
-	status = runInitProtocol(t, initConfig{initCommon: initCommon{Row: "bogus", Cmd: "/bin/true", Env: []string{}}}, sysProcAttr(minimalRow, true))
+	status = runInitProtocol(t, initConfig{initCommon: initCommon{Row: "bogus", Cmd: "/bin/true", Env: []string{}}}, sysProcAttr(minimalRow(), true))
 	if outcome, reason := classifyStatus(status); outcome != initApplyFailed || !strings.Contains(reason, "unknown row") {
 		t.Fatalf("an unknown row reported as %v %q (status %q)", outcome, reason, status)
 	}
@@ -3135,7 +3135,7 @@ func TestNamespaceRefusal(t *testing.T) {
 		{&os.PathError{Op: "fork/exec", Path: "/proc/self/exe", Err: syscall.ENOENT}, 0, false},
 		{errors.New("no errno"), 0, false},
 	} {
-		if got, ok := refusal(c.err, namespaceRefusals); got != c.want || ok != c.ok {
+		if got, ok := refusal(c.err, namespaceRefusals()); got != c.want || ok != c.ok {
 			t.Errorf("refusal(%v) = %v %v, want %v %v", c.err, got, ok, c.want, c.ok)
 		}
 	}

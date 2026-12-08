@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -47,14 +48,14 @@ type initConfig struct {
 }
 
 type linuxSandbox struct {
-	spec   Spec
-	row    row // the row that ran; meaningful once cmd is set
-	cmd    *exec.Cmd
-	bounds bounds
-	final  *Stats // the accounting read at Wait, before the cgroup went
-	// cpuKills is the CPU bound's kill, told at the reap from the dead
-	// process's CPU time (Wait).
-	cpuKills uint64
+	spec Spec
+	row  row // the row that ran; meaningful once cmd is set
+	cmd  *exec.Cmd
+
+	mu       sync.Mutex // guards bounds, final, and cpuKills across Wait, release, Destroy, Stats
+	bounds   bounds
+	final    *Stats // the accounting read at Wait, before the cgroup went
+	cpuKills uint64 // the CPU bound's kill, told at the reap from the dead process's CPU time (Wait)
 
 	outcome outcome // Wait's reaping memoized: Destroy waits too
 }
@@ -121,7 +122,6 @@ func (s *linuxSandbox) Start(ctx context.Context) error {
 		if b.cgroup != nil {
 			_ = b.cgroup.Delete()
 		}
-		s.bounds = bounds{}
 		return err
 	}
 
@@ -167,14 +167,16 @@ func (s *linuxSandbox) Start(ctx context.Context) error {
 		}
 		return nil
 	}
-	err = startInit(ctx, r.tier, cmd, &cfg, started, func() { _ = cmd.Process.Kill() })
+	err = startInit(ctx, r.tier, cmd, &cfg, started, func() { _ = killRun(r, b, cmd.Process) })
 	if cgroupFD != nil {
 		cgroupFD.Close() // a start that never ran started
 	}
 	if err != nil {
 		return fail(err)
 	}
+	s.mu.Lock()
 	s.bounds = b
+	s.mu.Unlock()
 	s.cmd = cmd
 	s.row = r
 	return nil
@@ -302,12 +304,22 @@ func checkELF(path string, static bool) error {
 			}
 		}
 	}
-	want, ok := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64, "386": elf.EM_386, "arm": elf.EM_ARM}[runtime.GOARCH]
-	if !ok {
+	var wantMachine elf.Machine
+	var wantClass elf.Class
+	switch runtime.GOARCH {
+	case "amd64":
+		wantMachine, wantClass = elf.EM_X86_64, elf.ELFCLASS64
+	case "arm64":
+		wantMachine, wantClass = elf.EM_AARCH64, elf.ELFCLASS64
+	case "386":
+		wantMachine, wantClass = elf.EM_386, elf.ELFCLASS32
+	case "arm":
+		wantMachine, wantClass = elf.EM_ARM, elf.ELFCLASS32
+	default:
 		return fmt.Errorf("the native ABI on %s is unknown to this row", runtime.GOARCH)
 	}
-	if f.Machine != want {
-		return fmt.Errorf("built for %s; this row runs %s only", f.Machine, want)
+	if f.Machine != wantMachine || f.Class != wantClass {
+		return fmt.Errorf("built for %s (%s); this row runs %s (%s) only", f.Machine, f.Class, wantMachine, wantClass)
 	}
 	return nil
 }
@@ -336,10 +348,17 @@ func (s *linuxSandbox) Wait() (ExitStatus, error) {
 		return status, err
 	}
 	// The payload's own CPU time is read from its zombie before the
-	// reap: the reap's rusage adds the time of every child the payload
-	// reaped, which RLIMIT_CPU, a bound on the process alone, never
-	// counts.
-	own, ownErr := zombieCPUTime(s.cmd.Process.Pid)
+	// reap when a CPU bound was stated: the reap's rusage adds the
+	// time of every child the payload reaped, which RLIMIT_CPU, a
+	// bound on the process alone, never counts.
+	var own time.Duration
+	var ownErr error
+	s.mu.Lock()
+	cpuLimit := s.bounds.cpu
+	s.mu.Unlock()
+	if cpuLimit > 0 {
+		own, ownErr = zombieCPUTime(s.cmd.Process.Pid)
+	}
 	status, err := reaped(s.cmd, s.cmd.Wait())
 	if err != nil {
 		s.outcome.end(ExitStatus{}, err)
@@ -352,10 +371,11 @@ func (s *linuxSandbox) Wait() (ExitStatus, error) {
 	// that clock reached the bound is misattributed, the one cost; a
 	// clock short of the bound leaves a kill unattributed, never
 	// attributes another's.
+	var waitErr error
+	s.mu.Lock()
 	if s.bounds.cpu > 0 && status.Signaled && status.Signal == syscall.SIGKILL && ownErr == nil && own >= s.bounds.cpu {
 		s.cpuKills = 1
 	}
-	var waitErr error
 	if s.bounds.cgroup != nil {
 		st, serr := s.bounds.stats()
 		if serr != nil {
@@ -364,6 +384,7 @@ func (s *linuxSandbox) Wait() (ExitStatus, error) {
 			s.final = &st
 		}
 	}
+	s.mu.Unlock()
 	s.outcome.end(status, waitErr)
 	if rerr := s.outcome.release(s.release); rerr != nil {
 		return status, errors.Join(waitErr, rerr)
@@ -374,6 +395,8 @@ func (s *linuxSandbox) Wait() (ExitStatus, error) {
 // release deletes the run's cgroup once; idempotent, and a failure
 // leaves the cgroup owned for a later retry.
 func (s *linuxSandbox) release() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.bounds.cgroup == nil {
 		return nil
 	}
@@ -400,13 +423,18 @@ func (s *linuxSandbox) Destroy() error {
 		return nil
 	}
 	if !s.outcome.ended() {
-		_ = killRun(s.row, s.bounds, s.cmd.Process)
+		s.mu.Lock()
+		b := s.bounds
+		s.mu.Unlock()
+		_ = killRun(s.row, b, s.cmd.Process)
 	}
 	_, err := s.Wait()
 	return err
 }
 
 func (s *linuxSandbox) Stats() (Stats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.final != nil {
 		st := *s.final
 		st.CPUKills = s.cpuKills
@@ -603,7 +631,13 @@ func composeWorld(cfg initConfig) error {
 	}
 	for _, b := range cfg.Binds {
 		if b.ReadOnly {
-			if err := nslinux.RemountReadOnlyTree(b.Target, "/proc/self/mountinfo"); err != nil {
+			var err error
+			if cfg.Root != "" {
+				err = nslinux.RemountReadOnlyBoundTree(b.Target, "/proc/self/mountinfo")
+			} else {
+				err = nslinux.RemountReadOnlyTree(b.Target, "/proc/self/mountinfo")
+			}
+			if err != nil {
 				return err
 			}
 		}

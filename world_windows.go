@@ -130,6 +130,9 @@ func ownsEntry(p string) (bool, error) {
 	if err != nil {
 		return false, &os.PathError{Op: "stat", Path: p, Err: err}
 	}
+	if sd == nil {
+		return false, &os.PathError{Op: "stat", Path: p, Err: errors.New("no security descriptor")}
+	}
 	owner, _, err := sd.Owner()
 	if err != nil {
 		return false, err

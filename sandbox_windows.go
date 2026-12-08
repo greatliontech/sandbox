@@ -29,14 +29,14 @@ import (
 // Job Object on every row, every process of the run born into it,
 // holding the bounds and the kill tie.
 type windowsSandbox struct {
-	spec    Spec
-	row     row // the row that ran; meaningful once process is set
-	process windows.Handle
-	profile *profile
-	held    []grantee // the entries carrying the container, not yet relieved
-	bounds  *bounds
-	copiers sync.WaitGroup
-	closers []io.Closer
+	spec       Spec
+	row        row // the row that ran; meaningful once process is set
+	process    windows.Handle
+	profile    *profile
+	held       []grantee // the entries carrying the container, not yet relieved
+	bounds     *bounds
+	outCopiers sync.WaitGroup // Stdout/Stderr copiers only; never waits on blocking Spec.Stdin
+	closers    []io.Closer
 
 	mu      sync.Mutex // guards final and the run's end
 	final   *Stats
@@ -170,8 +170,10 @@ func (s *windowsSandbox) Start(ctx context.Context) error {
 			return fail(fmt.Errorf("sandbox: appcontainer profile: %w", err))
 		}
 		for _, g := range w.grants {
-			switch err := admit(g.path, p.sid, g.write); {
+			switch err := admit(ctx, g.path, p.sid, g.write); {
 			case errors.Is(err, errReachedAlready):
+			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+				return fail(err)
 			case err != nil:
 				return fail(fmt.Errorf("%w: cannot grant %s to the container: %v", ErrUndeliverable, g.path, err))
 			default:
@@ -190,16 +192,18 @@ func (s *windowsSandbox) Start(ctx context.Context) error {
 	if err != nil {
 		return fail(err)
 	}
-	// A process abandoned before it ran: ended and its streams closed;
-	// the copiers end on their own as the pipes do (a stated reader
-	// that never ends keeps its copier, as it would keep Wait).
+	// A process abandoned before it ran: ended, waited for so its
+	// inherited pipe handles close, its streams closed, and any
+	// Stdout/Stderr copiers drained before returning.
 	abandon := func(err error) error {
 		windows.TerminateProcess(pi.Process, KillExitCode)
+		_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
 		windows.CloseHandle(pi.Thread)
 		windows.CloseHandle(pi.Process)
 		for _, c := range closers {
 			c.Close()
 		}
+		s.outCopiers.Wait()
 		return fail(err)
 	}
 	// The grants are judged whole with the run's own identity, which
@@ -207,11 +211,14 @@ func (s *windowsSandbox) Start(ctx context.Context) error {
 	// beneath each grant allow it is the platform's own access check
 	// to say.
 	if p != nil {
-		if err := deliveredWhole(pi.Process, w.grants); err != nil {
+		if err := deliveredWhole(ctx, pi.Process, w.grants); err != nil {
 			return abandon(err)
 		}
 	}
 	if err := b.assign(pi.Process); err != nil {
+		return abandon(err)
+	}
+	if err := ctx.Err(); err != nil {
 		return abandon(err)
 	}
 	b.start()
@@ -284,6 +291,7 @@ func (s *windowsSandbox) create(w world, caps *securityCapabilities, env []strin
 		for _, c := range closers {
 			c.Close()
 		}
+		s.outCopiers.Wait()
 	}
 	si := &windows.StartupInfoEx{}
 	si.Cb = uint32(unsafe.Sizeof(*si))
@@ -334,18 +342,18 @@ func (s *windowsSandbox) create(w world, caps *securityCapabilities, env []strin
 	exeP, err := windows.UTF16PtrFromString(w.cmd)
 	if err != nil {
 		closeAll()
-		return pi, nil, fmt.Errorf("sandbox: exec: %w", err)
+		return pi, nil, fmt.Errorf("%w: exec: %v", ErrUndeliverable, err)
 	}
 	cmdP, err := windows.UTF16PtrFromString(cmdline)
 	if err != nil {
 		closeAll()
-		return pi, nil, fmt.Errorf("sandbox: arguments: %w", err)
+		return pi, nil, fmt.Errorf("%w: arguments: %v", ErrUndeliverable, err)
 	}
 	var dirP *uint16
 	if w.workDir != "" {
 		if dirP, err = windows.UTF16PtrFromString(w.workDir); err != nil {
 			closeAll()
-			return pi, nil, fmt.Errorf("sandbox: workdir: %w", err)
+			return pi, nil, fmt.Errorf("%w: workdir: %v", ErrUndeliverable, err)
 		}
 	}
 	block, err := envBlock(env)
@@ -421,10 +429,8 @@ func (s *windowsSandbox) stream(i int, v any) (windows.Handle, []io.Closer, erro
 			return 0, nil, err
 		}
 		wf := os.NewFile(uintptr(w), "stdin")
-		s.copiers.Add(1)
 		go func() {
-			defer s.copiers.Done()
-			io.Copy(wf, v.(io.Reader))
+			_, _ = io.Copy(wf, v.(io.Reader))
 			wf.Close()
 		}()
 		return theirs, []io.Closer{handleCloser{theirs}, wf}, nil
@@ -436,10 +442,10 @@ func (s *windowsSandbox) stream(i int, v any) (windows.Handle, []io.Closer, erro
 		return 0, nil, err
 	}
 	rf := os.NewFile(uintptr(r), "stdout")
-	s.copiers.Add(1)
+	s.outCopiers.Add(1)
 	go func() {
-		defer s.copiers.Done()
-		io.Copy(v.(io.Writer), rf)
+		defer s.outCopiers.Done()
+		_, _ = io.Copy(v.(io.Writer), rf)
 		rf.Close()
 	}()
 	return theirs, []io.Closer{handleCloser{theirs}}, nil
@@ -452,7 +458,7 @@ func envBlock(env []string) ([]uint16, error) {
 	for _, kv := range env {
 		u, err := windows.UTF16FromString(kv)
 		if err != nil {
-			return nil, fmt.Errorf("sandbox: environment entry %q: %w", kv, err)
+			return nil, fmt.Errorf("%w: environment entry %q: %v", ErrUndeliverable, kv, err)
 		}
 		block = append(block, u...)
 	}
@@ -504,7 +510,7 @@ func (s *windowsSandbox) Wait() (ExitStatus, error) {
 	for _, c := range s.closers {
 		c.Close()
 	}
-	s.copiers.Wait()
+	s.outCopiers.Wait()
 	// The handle is closed only once no Signal can reach it.
 	s.mu.Lock()
 	s.final, s.running = &st, false
@@ -572,7 +578,7 @@ func (s *windowsSandbox) Destroy() error {
 // the run goes on and final after Wait.
 func (s *windowsSandbox) Stats() (Stats, error) {
 	if s.process == 0 {
-		return Stats{}, errors.New("sandbox: not started")
+		return Stats{Accounting: AccountingNone}, nil
 	}
 	s.mu.Lock()
 	final := s.final
@@ -680,9 +686,15 @@ func openDescriptorMutex() (windows.Handle, error) {
 // and the session-scoped Windows kernel mutex on a pinned OS thread
 // (Win32 mutex ownership is thread-affine). WAIT_ABANDONED is accepted
 // so a peer process killed mid-update never wedges subsequent runs.
-func withDescriptorLock(fn func() error) error {
+func withDescriptorLock(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	descriptors.Lock()
 	defer descriptors.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -693,8 +705,17 @@ func withDescriptorLock(fn func() error) error {
 	}
 	defer windows.CloseHandle(h)
 
-	event, err := windows.WaitForSingleObject(h, windows.INFINITE)
-	if err != nil || (event != windows.WAIT_OBJECT_0 && event != windows.WAIT_ABANDONED) {
+	for {
+		event, err := windows.WaitForSingleObject(h, 100)
+		if err == nil && (event == windows.WAIT_OBJECT_0 || event == windows.WAIT_ABANDONED) {
+			break
+		}
+		if err == nil && event == uint32(windows.WAIT_TIMEOUT) {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			continue
+		}
 		return fmt.Errorf("sandbox: wait descriptor mutex (event %#x): %w", event, err)
 	}
 	defer func() { _ = windows.ReleaseMutex(h) }()
@@ -705,7 +726,7 @@ func withDescriptorLock(fn func() error) error {
 // errReachedAlready is admit's answer where the entry needs none:
 // the platform grants every package what the directory already
 // allows, and the caller may not write its descriptor.
-var errReachedAlready = errors.New("reached by every package already")
+const errReachedAlready Error = "reached by every package already"
 
 // readAccess is what a grant read and executed carries; writeAccess
 // what a read-write one carries besides: data written and entries
@@ -721,20 +742,35 @@ const (
 // security descriptor. Where the descriptor may not be written and
 // the directory already allows every package what the entry would
 // (the platform's own directories, System32 among them), the entry
-// is not needed and errReachedAlready says so.
-func admit(path string, sid *windows.SID, write bool) error {
+// is not needed and errReachedAlready says so. A NULL DACL grants
+// unrestricted access (including write/delete/WRITE_DAC) to every
+// identity and cannot enforce a scoped grant, so admit fails closed
+// without overwriting the host's NULL DACL.
+func admit(ctx context.Context, path string, sid *windows.SID, write bool) error {
 	access := windows.ACCESS_MASK(readAccess)
 	if write {
 		access = writeAccess
 	}
-	return withDescriptorLock(func() error {
+	return withDescriptorLock(ctx, func() error {
 		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 		if err != nil {
 			return err
 		}
+		if sd == nil {
+			return errors.New("no security descriptor")
+		}
 		old, _, err := sd.DACL()
 		if err != nil {
 			return err
+		}
+		if old == nil {
+			// A NULL DACL grants unrestricted access to every identity
+			// (breaking Root immutability, ReadOnly grants, and
+			// WRITE_DAC/WRITE_OWNER denial), and passing nil to
+			// ACLFromEntries would replace it with a single-ACE ACL
+			// revoking all other principals. Fail closed without
+			// mutating the host descriptor.
+			return errors.New("security descriptor has a NULL DACL (unrestricted access)")
 		}
 		acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
 			AccessPermissions: access,
@@ -759,7 +795,10 @@ func admit(path string, sid *windows.SID, write bool) error {
 // deliveredWhole holds every whole grant to being delivered whole to
 // the process's identity (reached), its token impersonated for the
 // platform's access check.
-func deliveredWhole(process windows.Handle, grants []grantee) error {
+func deliveredWhole(ctx context.Context, process windows.Handle, grants []grantee) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var primary, token windows.Token
 	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &primary); err != nil {
 		return fmt.Errorf("sandbox: the run's token: %w", err)
@@ -773,7 +812,10 @@ func deliveredWhole(process windows.Handle, grants []grantee) error {
 		if !g.whole {
 			continue
 		}
-		if err := reached(g.path, token, g.write); err != nil {
+		if err := reached(ctx, g.path, token, g.write); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return fmt.Errorf("%w: grant %s is not delivered whole: %v", ErrUndeliverable, g.path, err)
 		}
 	}
@@ -795,8 +837,11 @@ func deliveredWhole(process windows.Handle, grants []grantee) error {
 // grants through the directory (FILE_DELETE_CHILD) or the entry's
 // own DELETE; an entry beneath is held to its data alone, its
 // directory's right covering it.
-func reached(path string, token windows.Token, write bool) error {
+func reached(ctx context.Context, path string, token windows.Token, write bool) error {
 	return filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
 			return err
 		}
@@ -806,6 +851,9 @@ func reached(path string, token windows.Token, write bool) error {
 		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION)
 		if err != nil {
 			return &os.PathError{Op: "security", Path: p, Err: err}
+		}
+		if sd == nil {
+			return &os.PathError{Op: "security", Path: p, Err: errors.New("no security descriptor")}
 		}
 		desired := windows.ACCESS_MASK(windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE)
 		if write {
@@ -903,14 +951,20 @@ func relieve(path string, sid *windows.SID) error {
 	if sid == nil {
 		return nil
 	}
-	return withDescriptorLock(func() error {
+	return withDescriptorLock(context.Background(), func() error {
 		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 		if err != nil {
 			return err
 		}
+		if sd == nil {
+			return nil
+		}
 		old, _, err := sd.DACL()
 		if err != nil {
 			return err
+		}
+		if old == nil {
+			return nil
 		}
 		acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
 			AccessPermissions: windows.GENERIC_ALL,

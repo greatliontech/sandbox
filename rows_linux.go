@@ -11,6 +11,7 @@ import (
 	"slices"
 	"syscall"
 
+	"github.com/elastic/go-seccomp-bpf/arch"
 	"github.com/greatliontech/sandbox/internal/nslinux"
 )
 
@@ -25,11 +26,9 @@ type row struct {
 	tier Isolation
 }
 
-var (
-	strongRow  = row{tier: Strong}
-	osRow      = row{tier: OS}
-	minimalRow = row{tier: Minimal}
-)
+func strongRow() row  { return row{tier: Strong} }
+func osRow() row      { return row{tier: OS} }
+func minimalRow() row { return row{tier: Minimal} }
 
 // groupKill reports whether the row's own kill tie is the process
 // group — every row without a pid namespace. The clone puts such a
@@ -106,15 +105,15 @@ func selectRow(f hostFacts, network bool) (row, []string) {
 		below = append(below, f.seccompKill.Error())
 	}
 	if len(below) == 0 {
-		return strongRow, nil
+		return strongRow(), nil
 	}
 	if f.landlock != nil {
 		below = append(below, f.landlock.Error())
 	}
 	if f.landlock == nil && f.seccompKill == nil {
-		return osRow, below
+		return osRow(), below
 	}
-	return minimalRow, below
+	return minimalRow(), below
 }
 
 // host caches the probed facts; hostOverride is the seam tests set to
@@ -131,29 +130,33 @@ func hostFactsFor(ctx context.Context) (hostFacts, error) {
 	return host.get(ctx, "", probeHost)
 }
 
-// namespaceRefusals are the kernel's answers that a namespace cannot
-// be created: EPERM where unprivileged user namespaces are disabled
-// or restricted by sysctl, EACCES where a security module restricts
-// them — AppArmor's restriction of unprivileged user namespaces, on
-// by default on Ubuntu 24.04, answers so — ENOSPC where a namespace
-// budget is exhausted, EINVAL or ENOSYS where a namespace type is
-// not built.
-var namespaceRefusals = []syscall.Errno{syscall.EPERM, syscall.EACCES, syscall.ENOSPC, syscall.EINVAL, syscall.ENOSYS}
+// namespaceRefusals returns the kernel's answers that a namespace
+// cannot be created: EPERM where unprivileged user namespaces are
+// disabled or restricted by sysctl, EACCES where a security module
+// restricts them — AppArmor's restriction of unprivileged user
+// namespaces, on by default on Ubuntu 24.04, answers so — ENOSPC
+// where a namespace budget is exhausted, EINVAL or ENOSYS where a
+// namespace type is not built.
+func namespaceRefusals() []syscall.Errno {
+	return []syscall.Errno{syscall.EPERM, syscall.EACCES, syscall.ENOSPC, syscall.EINVAL, syscall.ENOSYS}
+}
 
 // probeHost asks the kernel: a clone of this binary into the Strong
 // row's namespaces, the network namespace included; where that is
 // refused, the same clone without the network namespace, since a
 // kernel built without network namespaces refuses that flag alone;
-// the seccomp kill-process action; and the Landlock ABI.
+// the native syscall architecture table and seccomp kill-process
+// action; and the Landlock ABI.
 func probeHost(ctx context.Context) (hostFacts, error) {
 	var f hostFacts
-	refused, err := probeReexec(ctx, sysProcAttr(strongRow, false), namespaceRefusals...)
+	refusals := namespaceRefusals()
+	refused, err := probeReexec(ctx, sysProcAttr(strongRow(), false), refusals...)
 	if err != nil {
 		return f, fmt.Errorf("sandbox: namespace probe: %w", err)
 	}
 	if refused != nil {
 		f.netns = fmt.Errorf("network namespace: %w", refused)
-		refused, err = probeReexec(ctx, sysProcAttr(strongRow, true), namespaceRefusals...)
+		refused, err = probeReexec(ctx, sysProcAttr(strongRow(), true), refusals...)
 		if err != nil {
 			return f, fmt.Errorf("sandbox: namespace probe: %w", err)
 		}
@@ -161,7 +164,11 @@ func probeHost(ctx context.Context) (hostFacts, error) {
 			f.namespaces = fmt.Errorf("namespaces: %w", refused)
 		}
 	}
-	f.seccompKill = nslinux.KillProcessAvailable()
+	if _, err := arch.GetInfo(""); err != nil {
+		f.seccompKill = fmt.Errorf("seccomp: %w", err)
+	} else {
+		f.seccompKill = nslinux.KillProcessAvailable()
+	}
 	f.landlockABI, f.landlock = nslinux.LandlockABI()
 	return f, nil
 }

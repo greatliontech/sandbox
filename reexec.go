@@ -84,10 +84,11 @@ type initCommon struct {
 // own death reads as the row failing to apply, never as the
 // payload's exit (docs/specs/sandbox.md, Re-exec).
 type execPlan struct {
-	Cmd    string
-	Args   []string
-	Env    []string
-	Staged bool
+	Cmd     string         `json:"cmd"`
+	Args    []string       `json:"args,omitempty"`
+	Env     []string       `json:"env"`
+	Rlimits []rlimit.Limit `json:"rlimits,omitempty"`
+	Staged  bool           `json:"staged,omitempty"`
 }
 
 // runInit is the re-exec'd init: under the probe marker it exits at
@@ -286,18 +287,26 @@ func classifyStatus(status []byte) (initOutcome, string) {
 	st := string(status)
 	if strings.HasPrefix(st, statusApplying) {
 		// The applier was reached: nothing after the marker is the
-		// applier dying before the second stage ran, and the stage
-		// marker alone is the second stage dying before composing.
+		// applier dying before the second stage ran, an error marker
+		// right after is the init's exec of the applier itself failing
+		// (e.g. E2BIG or missing applier), and the stage marker alone
+		// is the second stage dying before composing.
 		st = strings.TrimPrefix(st, statusApplying)
 		if st == "" {
 			return initApplierDied, ""
 		}
-		if !strings.HasPrefix(st, statusStaged) {
+		switch {
+		case strings.HasPrefix(st, statusFailed):
+			return initRefused, strings.TrimSpace(strings.TrimPrefix(st, statusFailed))
+		case strings.HasPrefix(st, statusApplyFailed):
+			return initApplyFailed, strings.TrimSpace(strings.TrimPrefix(st, statusApplyFailed))
+		case strings.HasPrefix(st, statusStaged):
+			st = strings.TrimPrefix(st, statusStaged)
+			if st == "" {
+				return initStageDied, ""
+			}
+		default:
 			return initGarbled, ""
-		}
-		st = strings.TrimPrefix(st, statusStaged)
-		if st == "" {
-			return initStageDied, ""
 		}
 	}
 	switch {
@@ -338,10 +347,10 @@ func hostProbeEnv() []string {
 // init by kill, reaps it and is the error returned; otherwise the
 // outcome the status says and the status itself are returned, the
 // init running the payload where the outcome is initExeced and
-// exited otherwise, the caller's to reap. The config write cannot
-// block on a child that died: the pipe buffer holds it whole, and a
-// dead reader turns the write into EPIPE, which the status read
-// explains (initUnread).
+// exited otherwise, the caller's to reap. The config is streamed
+// concurrently with draining the status pipe so configs larger than
+// the OS pipe buffer never deadlock; a dead reader turns the write
+// into EPIPE, which the status read explains (initUnread).
 func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (initOutcome, string, []byte, error) {
 	cfgR, cfgW, err := os.Pipe()
 	if err != nil {
@@ -383,13 +392,29 @@ func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (init
 	if beforeConfigWrite != nil {
 		beforeConfigWrite()
 	}
-	encodeErr := json.NewEncoder(cfgW).Encode(cfg)
-	cfgW.Close()
+	// Stream the JSON config concurrently with draining statusR so
+	// configs larger than the OS pipe buffer never deadlock.
+	encodeCh := make(chan error, 1)
+	go func() {
+		err := json.NewEncoder(cfgW).Encode(cfg)
+		cfgW.Close()
+		encodeCh <- err
+	}()
 	status, readErr := io.ReadAll(statusR)
 	statusR.Close()
 	if readErr != nil {
-		return ended(fmt.Errorf("sandbox: read init status: %w", readErr))
+		// Unblock any stalled config writer before waiting for it.
+		cfgW.Close()
+		kill()
+		<-encodeCh
+		waitErr := cmd.Wait()
+		err := fmt.Errorf("sandbox: read init status: %w", readErr)
+		if waitErr != nil {
+			err = fmt.Errorf("%w (init: %v)", err, waitErr)
+		}
+		return initDied, "", nil, err
 	}
+	encodeErr := <-encodeCh
 	if encodeErr != nil && !initUnread(encodeErr, status) {
 		// The init never received a whole config; whatever it reported
 		// is the consequence of this fault, not of the intent. A write

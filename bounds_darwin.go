@@ -31,7 +31,10 @@ type bounds struct {
 }
 
 // selectBounds maps the limits to the platform's accounting.
-func selectBounds(l Limits) bounds {
+func selectBounds(l Limits) (bounds, error) {
+	if err := checkCPUSeconds(l.CPUSeconds); err != nil {
+		return bounds{}, err
+	}
 	var b bounds
 	if l.CPUSeconds > 0 {
 		b.rlimits = append(b.rlimits, rlimit.Limit{Resource: unix.RLIMIT_CPU, Cur: l.CPUSeconds, Max: l.CPUSeconds})
@@ -47,7 +50,7 @@ func selectBounds(l Limits) bounds {
 			interval: WatchdogInterval,
 		}
 	}
-	return b
+	return b, nil
 }
 
 // accounting is the reported mechanism: the watchdog where it bounds
@@ -265,11 +268,15 @@ func taskInfo(pid int) (taskReadings, error) {
 	if err != nil {
 		return taskReadings{}, err
 	}
+	nthreads := *(*int32)(unsafe.Pointer(&buf[threadsOffset]))
+	if nthreads < 0 {
+		return taskReadings{}, fmt.Errorf("proc_info: negative thread count %d", nthreads)
+	}
 	return taskReadings{
 		resident: r.at(residentOffset),
 		user:     user,
 		system:   system,
-		threads:  uint64(*(*int32)(unsafe.Pointer(&buf[threadsOffset]))),
+		threads:  uint64(nthreads),
 	}, nil
 }
 

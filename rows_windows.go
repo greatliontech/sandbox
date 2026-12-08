@@ -30,10 +30,8 @@ type row struct {
 	tier Isolation
 }
 
-var (
-	osRow      = row{tier: OS}
-	minimalRow = row{tier: Minimal}
-)
+func osRow() row      { return row{tier: OS} }
+func minimalRow() row { return row{tier: Minimal} }
 
 // refuses names the intent in spec the row cannot deliver, if any.
 // Neither row presents a hostname, and neither bounds an open-file
@@ -74,9 +72,9 @@ type hostFacts struct {
 // there.
 func selectRow(f hostFacts) (row, []string) {
 	if f.appContainer == nil {
-		return osRow, nil
+		return osRow(), nil
 	}
-	return minimalRow, []string{f.appContainer.Error()}
+	return minimalRow(), []string{f.appContainer.Error()}
 }
 
 // host caches the probed facts; hostOverride is the seam tests set to
@@ -101,12 +99,21 @@ func hostFactsFor(ctx context.Context) (hostFacts, error) {
 // user) is the fact that the OS row is out of reach; a failure to
 // take back what was made is an anomaly, not an answer.
 func probeHost(ctx context.Context) (f hostFacts, err error) {
+	if err := ctx.Err(); err != nil {
+		return f, err
+	}
 	if err := userenv.Load(); err != nil {
 		f.appContainer = fmt.Errorf("appcontainer: %v", err)
 		return f, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return f, err
+	}
 	p, err := newProfile("probe")
 	if err != nil {
+		if isTransientProbeErr(err) {
+			return f, fmt.Errorf("sandbox: appcontainer probe: %w", err)
+		}
 		f.appContainer = fmt.Errorf("appcontainer: %v", err)
 		return f, nil
 	}
@@ -115,12 +122,18 @@ func probeHost(ctx context.Context) (f hostFacts, err error) {
 			err = fmt.Errorf("sandbox: appcontainer probe: %w", derr)
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return f, err
+	}
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return f, fmt.Errorf("sandbox: appcontainer probe: %w", err)
 	}
 	pi, lerr := createUnder(filepath.Join(system, "cmd.exe"), &securityCapabilities{AppContainerSid: p.sid})
 	if lerr != nil {
+		if isTransientProbeErr(lerr) {
+			return f, fmt.Errorf("sandbox: appcontainer probe: %w", lerr)
+		}
 		f.appContainer = fmt.Errorf("appcontainer: a process under a container: %v", lerr)
 		return f, nil
 	}

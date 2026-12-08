@@ -977,6 +977,74 @@ func TestSystemdDelegationBoundaries(t *testing.T) {
 			t.Fatalf("systemctl invoked %d times, want 2 (1 failed + 1 cached success)", len(calls))
 		}
 	})
+
+	t.Run("querySystemdUnitCached singleflight respects waiter context deadlines", func(t *testing.T) {
+		binDir := t.TempDir()
+		startedFile := filepath.Join(binDir, "started")
+		gateFile := filepath.Join(binDir, "gate")
+		countFile := filepath.Join(binDir, "calls")
+		script := filepath.Join(binDir, "systemctl")
+		body := "#!/bin/sh\n" +
+			"printf 'x' >> " + countFile + "\n" +
+			"touch " + startedFile + "\n" +
+			"while [ ! -f " + gateFile + " ]; do sleep 0.01; done\n" +
+			"printf 'Delegate=yes\\nDelegateControllers=memory pids\\nOOMPolicy=continue\\n'\n"
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		unit := "sandbox-singleflight-test-" + strconv.Itoa(os.Getpid()) + ".scope"
+		t.Cleanup(func() {
+			systemdUnitMu.Lock()
+			delete(systemdUnitCache, unitCacheKey{userManager: true, unit: unit})
+			systemdUnitMu.Unlock()
+		})
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := querySystemdUnitCached(context.Background(), true, unit)
+			leaderDone <- err
+		}()
+		for i := 0; i < 200; i++ {
+			if _, err := os.Stat(startedFile); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		shortCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		if _, err := querySystemdUnitCached(shortCtx, true, unit); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("short waiter = %v, want context.DeadlineExceeded", err)
+		}
+		if err := os.WriteFile(gateFile, []byte("go"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-leaderDone; err != nil {
+			t.Fatalf("leader = %v, want nil", err)
+		}
+		calls, _ := os.ReadFile(countFile)
+		if len(calls) != 1 {
+			t.Fatalf("systemctl invoked %d times, want 1", len(calls))
+		}
+	})
+
+	t.Run("checkControllersAvailable fails closed before vacate when controller is missing", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "cgroup.controllers"), []byte("cpu pids\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkControllersAvailable(dir, []string{"pids"}); err != nil {
+			t.Fatalf("available controller failed: %v", err)
+		}
+		if err := checkControllersAvailable(dir, []string{"memory", "pids"}); !errors.Is(err, unix.ENOENT) {
+			t.Fatalf("missing memory controller = %v, want ENOENT", err)
+		}
+		emptyDir := t.TempDir()
+		if err := checkControllersAvailable(emptyDir, []string{"memory"}); err != nil {
+			t.Fatalf("unreadable cgroup.controllers should fall through cleanly, got %v", err)
+		}
+	})
 }
 
 func TestCgroupPathContainment(t *testing.T) {

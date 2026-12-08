@@ -12,9 +12,14 @@ import (
 )
 
 func int80getpid() int32
+func x32getpid() int32
 
 func main() {
 	fmt.Println("alive")
 	os.Stdout.Sync()
+	if len(os.Args) > 1 && os.Args[1] == "x32" {
+		fmt.Println("x32 getpid:", x32getpid())
+		return
+	}
 	fmt.Println("i386 getpid:", int80getpid())
 }

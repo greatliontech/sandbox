@@ -1,6 +1,6 @@
 # Extract `internal/nslinux` into shared Linux isolation primitives module
 
-**Lands:** the first change set touching `internal/nslinux/` in `sandbox` (or the corresponding `cgroupv2`/`seccomp`/`cap`/`pivot` code in `greatliontech/container` or `thegrumpylion/overseer`).
+**Lands:** next cross-repo isolation-primitives extraction pass coordinated across `sandbox` and `container` (triaged and rescheduled during single-repo v0.10 hardening because extracting a new shared module spans multiple repositories outside this pass).
 
 ## Context & Ruling
 

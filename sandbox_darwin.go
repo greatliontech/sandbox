@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
@@ -19,15 +20,15 @@ import (
 )
 
 // darwinSandbox is the Seatbelt backend. Start re-execs the calling
-// binary as the run's init (reexec.go): the init applies the bounds'
-// rlimits to itself, enters the working directory and, on the OS
-// row, execs the platform's sandbox-exec with the row's profile,
-// which applies the profile and execs this binary again as the
-// second stage (runStage), which execs the payload in place — one
-// pid from the init to the payload, the sentinel written only under
-// the applied profile, so the applier's own failure is the row
-// failing to apply and never the payload's exit; on the Minimal row
-// the init execs the payload itself. The run sits in a process group
+// binary as the run's init (reexec.go): the init enters the working
+// directory and, on the OS row, execs the platform's sandbox-exec with
+// the row's profile, which applies the profile and execs this binary
+// again as the second stage (runStage), which applies the bounds'
+// rlimits and execs the payload in place — one pid from the init to
+// the payload, the sentinel written only under the applied profile, so
+// the applier's own failure is the row failing to apply and never the
+// payload's exit; on the Minimal row the init applies the rlimits and
+// execs the payload itself. The run sits in a process group
 // of its own, the kill tie this platform affords; the watchdog
 // samples that group for the bounds the kernel will not hold
 // (bounds_darwin.go), and the group's remnants are ended when the
@@ -40,7 +41,26 @@ type darwinSandbox struct {
 	exited *exitWatch
 	bounds bounds
 
+	killMu  sync.Mutex // guards reaping so no group kill runs after cmd.Wait reaps the leader
+	reaping bool
 	outcome outcome // Wait's reaping memoized: Destroy waits too
+}
+
+func (s *darwinSandbox) killGroup() error {
+	s.killMu.Lock()
+	defer s.killMu.Unlock()
+	if s.reaping {
+		return nil
+	}
+	if s.cmd != nil && s.cmd.Process != nil {
+		if err := s.cmd.Process.Signal(syscall.Signal(0)); err != nil {
+			return err
+		}
+	}
+	if g := s.group.Load(); g != nil {
+		return g.kill()
+	}
+	return nil
 }
 
 // initConfig is the JSON payload handed to the re-exec'd init.
@@ -297,7 +317,10 @@ func (s *darwinSandbox) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	b := selectBounds(s.spec.Limits)
+	b, err := selectBounds(s.spec.Limits)
+	if err != nil {
+		return err
+	}
 	self, err := selfExecutable()
 	if err != nil {
 		return fmt.Errorf("sandbox: %w", err)
@@ -321,6 +344,14 @@ func (s *darwinSandbox) Start(ctx context.Context) error {
 	// is read, by the leader's pid alone, which the unreaped init
 	// still holds (os/exec stops watching the context at Wait).
 	cmd.Cancel = func() error {
+		s.killMu.Lock()
+		defer s.killMu.Unlock()
+		if s.reaping {
+			return os.ErrProcessDone
+		}
+		if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+			return err
+		}
 		if g := s.group.Load(); g != nil {
 			return g.kill()
 		}
@@ -386,13 +417,31 @@ func (s *darwinSandbox) Wait() (ExitStatus, error) {
 	if !s.outcome.begin() {
 		return s.outcome.result()
 	}
+	// Wait for the leader's exit notification while the leader is still
+	// an unreaped zombie pinning its PGID: exitWatch kills any group
+	// remnants before reaping, and halting the watchdog here ensures no
+	// sample or kill ever targets a recycled PGID after cmd.Wait. Only
+	// mark s.reaping before cmd.Wait when exitWatch confirmed the
+	// leader already exited; otherwise keep ctx cancellation and
+	// Destroy active until cmd.Wait finishes.
+	if s.exited != nil {
+		<-s.exited.done
+		if s.exited.fired.Load() {
+			if s.bounds.watch != nil {
+				s.bounds.watch.halt()
+			}
+			s.killMu.Lock()
+			s.reaping = true
+			s.killMu.Unlock()
+		}
+	}
 	status, err := reaped(s.cmd, s.cmd.Wait())
+	s.killMu.Lock()
+	s.reaping = true
+	s.killMu.Unlock()
 	s.exited.halt()
 	if s.bounds.watch != nil {
 		s.bounds.watch.halt()
-	}
-	_ = s.group.Load().kill()
-	if s.bounds.watch != nil {
 		if _, _, werr := s.bounds.watch.stats(); werr != nil && err == nil {
 			err = werr
 		}
@@ -416,7 +465,7 @@ func (s *darwinSandbox) Destroy() error {
 		return nil
 	}
 	if !s.outcome.ended() {
-		_ = s.group.Load().kill()
+		_ = s.killGroup()
 	}
 	_, err := s.Wait()
 	return err
@@ -428,7 +477,7 @@ func (s *darwinSandbox) Destroy() error {
 // saw and its one kill, by the bound that made it.
 func (s *darwinSandbox) Stats() (Stats, error) {
 	if s.cmd == nil {
-		return Stats{}, errors.New("sandbox: not started")
+		return Stats{Accounting: AccountingNone}, nil
 	}
 	st := Stats{Accounting: s.bounds.accounting()}
 	if s.bounds.watch != nil {
@@ -442,19 +491,16 @@ func (s *darwinSandbox) Stats() (Stats, error) {
 }
 
 // composeInit reads the config and composes the run on this platform:
-// the bounds' rlimits applied to the init itself, which the exec
-// hands on; the working directory entered; and the plan — the
-// platform's sandbox-exec applying the profile around this binary's
-// second stage on the OS row, the payload's plan carried to it
-// through the applier's environment; the payload itself on the
-// Minimal row.
+// the working directory entered; on the Minimal row the bounds'
+// rlimits applied to the init itself before execing the payload; on
+// the OS row the platform's sandbox-exec applying the profile around
+// this binary's second stage, which applies the rlimits right before
+// execing the payload so small open-file limits do not starve the
+// applier or second-stage startup.
 func composeInit() (execPlan, error) {
 	cfg, err := readInitConfig[initConfig]()
 	if err != nil {
 		return execPlan{}, err
-	}
-	if err := rlimit.Set(cfg.Rlimits); err != nil {
-		return execPlan{}, intentError{fmt.Errorf("bound: %w", err)}
 	}
 	if cfg.WorkDir != "" {
 		if err := os.Chdir(cfg.WorkDir); err != nil {
@@ -463,8 +509,12 @@ func composeInit() (execPlan, error) {
 	}
 	payload := execPlan{Cmd: cfg.Cmd, Args: cfg.Args, Env: cfg.Env}
 	if cfg.Profile == "" {
+		if err := rlimit.Set(cfg.Rlimits); err != nil {
+			return execPlan{}, intentError{fmt.Errorf("bound: %w", err)}
+		}
 		return payload, nil
 	}
+	payload.Rlimits = cfg.Rlimits
 	plan, err := json.Marshal(payload)
 	if err != nil {
 		return execPlan{}, fmt.Errorf("encode the second stage's plan: %w", err)
@@ -479,10 +529,18 @@ func composeInit() (execPlan, error) {
 
 // runStage is the second stage, this binary under the applied
 // profile: it reads the payload's plan from the applier's
-// environment and execs it, the sentinel written first
-// (execPayload).
+// environment, applies its rlimits, and execs it, the sentinel
+// written first (execPayload).
 func runStage() {
 	status := statusPipe()
+	report := func(msg string) {
+		if status != nil {
+			status.WriteString(msg)
+			status.Close()
+		} else {
+			fmt.Fprintln(os.Stderr, "sandbox-init:", msg)
+		}
+	}
 	if status != nil {
 		if _, err := status.WriteString(statusStaged); err != nil {
 			fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
@@ -491,14 +549,14 @@ func runStage() {
 	}
 	var plan execPlan
 	if err := json.Unmarshal([]byte(os.Getenv(envPlan)), &plan); err != nil {
-		msg := statusApplyFailed + fmt.Sprintf("decode the second stage's plan: %v", err)
-		if status != nil {
-			status.WriteString(msg)
-			status.Close()
-		} else {
-			fmt.Fprintln(os.Stderr, "sandbox-init:", msg)
-		}
+		report(statusApplyFailed + fmt.Sprintf("decode the second stage's plan: %v", err))
 		os.Exit(127)
+	}
+	if len(plan.Rlimits) > 0 {
+		if err := rlimit.Set(plan.Rlimits); err != nil {
+			report(statusFailed + fmt.Sprintf("bound: %v", err))
+			os.Exit(127)
+		}
 	}
 	execPayload(status, plan)
 }

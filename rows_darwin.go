@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -27,10 +29,8 @@ type row struct {
 	tier Isolation
 }
 
-var (
-	osRow      = row{tier: OS}
-	minimalRow = row{tier: Minimal}
-)
+func osRow() row      { return row{tier: OS} }
+func minimalRow() row { return row{tier: Minimal} }
 
 // refuses names the intent in spec the row cannot deliver, if any.
 // The OS row presents no hostname (no UTS namespace on this
@@ -78,9 +78,9 @@ type hostFacts struct {
 // there.
 func selectRow(f hostFacts) (row, []string) {
 	if f.seatbelt == nil {
-		return osRow, nil
+		return osRow(), nil
 	}
-	return minimalRow, []string{f.seatbelt.Error()}
+	return minimalRow(), []string{f.seatbelt.Error()}
 }
 
 // sandboxExec is the platform's profile applier: it compiles a
@@ -219,8 +219,10 @@ func sysProcAttr() *syscall.SysProcAttr {
 // wakes the goroutine for halt, which closes the queue only once the
 // goroutine is done with its descriptor.
 type exitWatch struct {
-	kq   int
-	done chan struct{}
+	kq        int
+	done      chan struct{}
+	fired     atomic.Bool
+	closeOnce sync.Once
 }
 
 // haltIdent is the user event's identity on the watch's queue.
@@ -229,6 +231,10 @@ const haltIdent = 1
 func watchExit(g group) (*exitWatch, error) {
 	kq, err := unix.Kqueue()
 	if err != nil {
+		return nil, fmt.Errorf("sandbox: exit watch: %w", err)
+	}
+	if _, err := unix.FcntlInt(uintptr(kq), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		unix.Close(kq)
 		return nil, fmt.Errorf("sandbox: exit watch: %w", err)
 	}
 	events := []unix.Kevent_t{
@@ -252,6 +258,7 @@ func watchExit(g group) (*exitWatch, error) {
 				return
 			}
 			if out[0].Filter == unix.EVFILT_PROC {
+				w.fired.Store(true)
 				_ = g.kill()
 			}
 			return
@@ -268,8 +275,14 @@ func (w *exitWatch) halt() {
 	if w == nil {
 		return
 	}
-	trigger := []unix.Kevent_t{{Ident: haltIdent, Filter: unix.EVFILT_USER, Fflags: unix.NOTE_TRIGGER}}
-	_, _ = unix.Kevent(w.kq, trigger, nil, nil)
-	<-w.done
-	unix.Close(w.kq)
+	w.closeOnce.Do(func() {
+		trigger := []unix.Kevent_t{{Ident: haltIdent, Filter: unix.EVFILT_USER, Fflags: unix.NOTE_TRIGGER}}
+		for {
+			if _, err := unix.Kevent(w.kq, trigger, nil, nil); err != unix.EINTR {
+				break
+			}
+		}
+		<-w.done
+		unix.Close(w.kq)
+	})
 }

@@ -915,7 +915,7 @@ func TestAutomountGrantRefused(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(tree, point), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err = resolveWorld(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: point, Access: ReadWrite}}}, osRow)
+	_, err = resolveWorld(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: point, Access: ReadWrite}}}, osRow())
 	if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "an automount not yet triggered") {
 		t.Fatalf("a grant of %s: %v, want refused as unjudged", point, err)
 	}
@@ -943,7 +943,7 @@ func TestSocketGrantResolves(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tree, sock), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	w, err := resolveWorld(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: sock, Access: ReadWrite}}}, osRow)
+	w, err := resolveWorld(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: sock, Access: ReadWrite}}}, osRow())
 	if err != nil {
 		t.Fatalf("a socket grant: %v", err)
 	}
@@ -1075,12 +1075,23 @@ func TestImageRelative(t *testing.T) {
 	for p, want := range map[string]bool{
 		"/usr/lib/libSystem.B.dylib":                                         true,
 		"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": true,
+		"@executable_path":                                                   true,
 		"@executable_path/../lib/libfoo.dylib":                               true,
+		"@loader_path":                                                       true,
 		"@loader_path/libbar.dylib":                                          true,
+		"@rpath":                                                             true,
 		"@rpath/libbaz.dylib":                                                true,
+		"/usr/lib/../../tmp/evil.dylib":                                      false,
+		"/System/Library/../../tmp/evil.dylib":                               false,
+		"/usr/lib/..":                                                        false,
+		"/usr/lib/../share/evil.dylib":                                       false,
+		"@rpath_evil/foo.dylib":                                              false,
+		"@executable_path_evil/foo.dylib":                                    false,
+		"@loader_path_evil/foo.dylib":                                        false,
 		"/opt/homebrew/lib/libfoo.dylib":                                     false,
 		"/usr/local/lib/libfoo.dylib":                                        false,
 		"/lib/libc.dylib":                                                    false,
+		"":                                                                   false,
 	} {
 		if got := imageRelative(p); got != want {
 			t.Errorf("imageRelative(%q) = %v, want %v", p, got, want)

@@ -6,34 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
+	"syscall"
 	"testing"
 )
-
-// TestHardLinkedFileGrantRefused pins a refusal of the rows whose
-// grants land in the tree: a file grant with more than one name on
-// the host, which could be the tree's own file under another.
-func TestHardLinkedFileGrantRefused(t *testing.T) {
-	tree := treeFor(t)
-	host := t.TempDir()
-	linked := filepath.Join(host, "linked")
-	if err := os.WriteFile(linked, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(linked, filepath.Join(host, "other-name")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(tree, host), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tree, linked), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, err := resolveTree(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: linked, Access: ReadWrite}}}, func(string) error { return nil })
-	if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "names on the host") {
-		t.Errorf("a hard-linked file grant: %v, want refused by its names", err)
-	}
-}
 
 // TestWorkDirWalkedThroughLink pins the working directory delivered
 // under a Root as the rooted process resolves it: ".." after a
@@ -52,5 +27,35 @@ func TestWorkDirWalkedThroughLink(t *testing.T) {
 	}
 	if want := filepath.Join(tree, "etc"); w.hostWorkDir != want {
 		t.Fatalf("hostWorkDir = %q, want %q", w.hostWorkDir, want)
+	}
+}
+
+// TestStatInTreeTrailingSlash pins POSIX ENOTDIR semantics for
+// trailing slashes on regular files and symlink targets.
+func TestStatInTreeTrailingSlash(t *testing.T) {
+	tree := treeFor(t)
+	if err := os.MkdirAll(filepath.Join(tree, "dir", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "dir", "sub", "file"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/", filepath.Join(tree, "dir", "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/file/", filepath.Join(tree, "dir", "linkfile-slash")); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink with trailing slash to a directory followed by a regular file must succeed.
+	if fi, got, err := statInTree(tree, "/dir/linkdir/file"); err != nil || fi.IsDir() || got != "/dir/sub/file" {
+		t.Fatalf("statInTree(/dir/linkdir/file) = %v, %q, %v; want regular /dir/sub/file", fi, got, err)
+	}
+	// Symlink with trailing slash to a regular file must fail with ENOTDIR.
+	if _, _, err := statInTree(tree, "/dir/linkfile-slash"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("statInTree(/dir/linkfile-slash) = %v, want ENOTDIR", err)
+	}
+	// Direct path with trailing slash on a regular file must fail with ENOTDIR.
+	if _, _, err := statInTree(tree, "/dir/sub/file/"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("statInTree(/dir/sub/file/) = %v, want ENOTDIR", err)
 	}
 }

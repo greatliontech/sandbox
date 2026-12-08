@@ -47,7 +47,7 @@ func strongSeccompPolicy(native *arch.Info) seccomp.Policy {
 		return seccomp.SyscallGroup{Action: seccomp.ActionErrno, Names: present}
 	}
 	var groups []seccomp.SyscallGroup
-	for _, family := range strongDenied {
+	for _, family := range strongDenied() {
 		if g := deny(family...); len(g.Names) > 0 {
 			groups = append(groups, g)
 		}
@@ -105,19 +105,21 @@ func osSeccompPolicy(native *arch.Info, network bool) seccomp.Policy {
 	return policy
 }
 
-// strongDenied is the Strong row's deny list by family, spelled once
-// so a test can hold every name against the architecture tables.
-var strongDenied = [][]string{
-	{"mount", "umount2", "mount_setattr", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick", "pivot_root", "chroot"},
-	{"unshare", "setns"},
-	{"sethostname", "setdomainname"},
-	{"init_module", "finit_module", "delete_module"},
-	{"reboot", "kexec_load", "kexec_file_load"},
-	{"swapon", "swapoff"},
-	{"settimeofday", "clock_settime", "clock_settime64", "clock_adjtime", "clock_adjtime64", "adjtimex"},
-	{"acct", "quotactl", "quotactl_fd"},
-	{"add_key", "request_key", "keyctl"},
-	{"ptrace", "perf_event_open", "bpf", "userfaultfd"},
-	{"io_uring_setup", "io_uring_enter", "io_uring_register"},
-	{"process_vm_readv", "process_vm_writev"},
+// strongDenied returns the Strong row's deny list by family, spelled
+// once so a test can hold every name against the architecture tables.
+func strongDenied() [][]string {
+	return [][]string{
+		{"mount", "umount", "umount2", "mount_setattr", "open_tree", "open_tree_attr", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick", "pivot_root", "chroot"},
+		{"unshare", "setns"},
+		{"sethostname", "setdomainname"},
+		{"init_module", "finit_module", "delete_module"},
+		{"reboot", "kexec_load", "kexec_file_load"},
+		{"swapon", "swapoff"},
+		{"settimeofday", "stime", "clock_settime", "clock_settime64", "clock_adjtime", "clock_adjtime64", "adjtimex"},
+		{"acct", "quotactl", "quotactl_fd"},
+		{"add_key", "request_key", "keyctl"},
+		{"ptrace", "pidfd_getfd", "perf_event_open", "bpf", "userfaultfd"},
+		{"io_uring_setup", "io_uring_enter", "io_uring_register"},
+		{"process_vm_readv", "process_vm_writev"},
+	}
 }

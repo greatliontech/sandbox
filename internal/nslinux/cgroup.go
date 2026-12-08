@@ -374,30 +374,77 @@ type unitCacheKey struct {
 	unit        string
 }
 
+type unitCacheCall struct {
+	done  chan struct{}
+	props SystemdUnitProps
+	ok    bool
+}
+
 var (
-	systemdUnitMu    sync.Mutex
-	systemdUnitCache = map[unitCacheKey]SystemdUnitProps{}
+	systemdUnitMu       sync.Mutex
+	systemdUnitCache    = map[unitCacheKey]SystemdUnitProps{}
+	systemdUnitInflight = map[unitCacheKey]*unitCacheCall{}
 )
 
 func querySystemdUnitCached(ctx context.Context, userManager bool, unit string) (SystemdUnitProps, error) {
-	if err := ctx.Err(); err != nil {
-		return SystemdUnitProps{}, err
-	}
 	key := unitCacheKey{userManager: userManager, unit: unit}
-	systemdUnitMu.Lock()
-	defer systemdUnitMu.Unlock()
-	if props, ok := systemdUnitCache[key]; ok {
+	for {
+		if err := ctx.Err(); err != nil {
+			return SystemdUnitProps{}, err
+		}
+		systemdUnitMu.Lock()
+		if props, ok := systemdUnitCache[key]; ok {
+			systemdUnitMu.Unlock()
+			return props, nil
+		}
+		if call, ok := systemdUnitInflight[key]; ok {
+			systemdUnitMu.Unlock()
+			select {
+			case <-call.done:
+				if call.ok {
+					return call.props, nil
+				}
+				continue
+			case <-ctx.Done():
+				return SystemdUnitProps{}, ctx.Err()
+			}
+		}
+		call := &unitCacheCall{done: make(chan struct{})}
+		systemdUnitInflight[key] = call
+		systemdUnitMu.Unlock()
+
+		completed := false
+		defer func() {
+			if !completed {
+				systemdUnitMu.Lock()
+				delete(systemdUnitInflight, key)
+				close(call.done)
+				systemdUnitMu.Unlock()
+			}
+		}()
+
+		props, err := querySystemdUnitLive(ctx, userManager, unit)
+		cancelled := ctx.Err() != nil
+
+		systemdUnitMu.Lock()
+		delete(systemdUnitInflight, key)
+		if !cancelled && err == nil {
+			systemdUnitCache[key] = props
+			call.props = props
+			call.ok = true
+		}
+		close(call.done)
+		completed = true
+		systemdUnitMu.Unlock()
+
+		if cancelled {
+			return SystemdUnitProps{}, ctx.Err()
+		}
+		if err != nil {
+			return SystemdUnitProps{}, err
+		}
 		return props, nil
 	}
-	props, err := querySystemdUnitLive(ctx, userManager, unit)
-	if ctx.Err() != nil {
-		return SystemdUnitProps{}, ctx.Err()
-	}
-	if err != nil {
-		return SystemdUnitProps{}, err
-	}
-	systemdUnitCache[key] = props
-	return props, nil
 }
 
 func querySystemdUnitLive(ctx context.Context, userManager bool, unit string) (SystemdUnitProps, error) {
@@ -438,24 +485,31 @@ func parseSystemdShow(out []byte) SystemdUnitProps {
 // controllers — as distinct from an anomaly (membership unreadable,
 // an abandoned directory irremovable), so a caller can fall back to
 // another accounting without matching error text.
-var ErrNoAncestryBase = errors.New("no directory on self's ancestry accepts it")
+const ErrNoAncestryBase Error = "no directory on self's ancestry accepts it"
 
-// domainControllers are the cgroup v2 controllers that make a cgroup
-// a domain; the others (cpu, cpuset, pids) are thread-capable. A
-// parent whose subtree_control names thread-capable controllers only
-// becomes an implicit thread root, after which its children are
-// domain-invalid and can host no process, and no domain controller
-// can be enabled there again — so a request naming no domain
-// controller is completed with memory before the write. The parent
-// then accounts memory for every child it has, permanently: the cost
-// of keeping it a domain.
-var domainControllers = map[string]bool{"memory": true, "io": true, "hugetlb": true, "rdma": true, "misc": true}
+// isDomainController reports whether c is a cgroup v2 controller that
+// makes a cgroup a domain; the others (cpu, cpuset, pids) are
+// thread-capable. A parent whose subtree_control names thread-capable
+// controllers only becomes an implicit thread root, after which its
+// children are domain-invalid and can host no process, and no domain
+// controller can be enabled there again — so a request naming no
+// domain controller is completed with memory before the write. The
+// parent then accounts memory for every child it has, permanently:
+// the cost of keeping it a domain.
+func isDomainController(c string) bool {
+	switch c {
+	case "memory", "io", "hugetlb", "rdma", "misc":
+		return true
+	default:
+		return false
+	}
+}
 
 // withDomain returns controllers with memory added when none of them
 // is a domain controller.
 func withDomain(controllers []string) []string {
 	for _, c := range controllers {
-		if domainControllers[c] {
+		if isDomainController(c) {
 			return controllers
 		}
 	}
@@ -492,6 +546,11 @@ func enableControllers(dir string, controllers []string) error {
 	}
 	err = writeExistingFile(ctlPath, strings.Join(missing, " "))
 	if errors.Is(err, unix.EBUSY) {
+		// Verify every requested controller is actually available in dir
+		// before vacating member processes into .supervisor.
+		if aerr := checkControllersAvailable(dir, controllers); aerr != nil {
+			return fmt.Errorf("cgroup: enable controllers %v in %s: %w", controllers, dir, aerr)
+		}
 		if verr := vacate(dir); verr != nil {
 			return fmt.Errorf("cgroup: enable controllers %v in %s: %w (vacating it: %v)", controllers, dir, err, verr)
 		}
@@ -499,6 +558,24 @@ func enableControllers(dir string, controllers []string) error {
 	}
 	if err != nil {
 		return fmt.Errorf("cgroup: enable controllers %v in %s: %w", controllers, dir, err)
+	}
+	return nil
+}
+
+// checkControllersAvailable returns an ENOENT-wrapped error if dir's
+// cgroup.controllers file is readable and omits any requested
+// controller. If cgroup.controllers cannot be read, it returns nil so
+// the caller falls through to the kernel's own refusal.
+func checkControllersAvailable(dir string, controllers []string) error {
+	availData, err := os.ReadFile(filepath.Join(dir, "cgroup.controllers"))
+	if err != nil {
+		return nil
+	}
+	avail := strings.Fields(string(availData))
+	for _, c := range controllers {
+		if !slices.Contains(avail, c) {
+			return fmt.Errorf("controller %q unavailable (%w)", c, unix.ENOENT)
+		}
 	}
 	return nil
 }
@@ -580,7 +657,7 @@ func (c *Cgroup) OpenFD() (*os.File, error) {
 // memory but not the swap the process may spill into, now or once
 // swap is turned on — no whole bound at all; on a kernel built
 // without swap there is nothing to close.
-var ErrSwapUnaccounted = errors.New("the kernel accounts no swap for this cgroup")
+const ErrSwapUnaccounted Error = "the kernel accounts no swap for this cgroup"
 
 // SetMemoryMax writes the hard memory limit (memory.max, in bytes)
 // and closes swap to the cgroup (memory.swap.max 0): a bound on

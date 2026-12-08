@@ -26,17 +26,17 @@ import (
 // accounting enforced the memory and process bounds is reported, so
 // a bound-exceeded death is attributable.
 //
-// The process-count and address-space bounds are the limits that
-// must not take effect before exec: the init that composes the
-// world is a multithreaded Go process, and a count that fits the
-// payload does not fit the init, nor does an address space the
-// runtime's arena reservations outgrow (a reservation refused is
-// the runtime's fatal "out of memory", the init dead before exec).
-// So the init applies them itself as its last act before exec — the
-// pids.max of the cgroup it was born into (opened before the pivot
-// takes the host view away, written after hardening), or
-// RLIMIT_NPROC, and RLIMIT_AS — while every other limit lands at clone or with the
-// early rlimits.
+// The process-count, open-files, and address-space bounds are the
+// limits that must not take effect before exec: the init that composes
+// the world is a multithreaded Go process that opens Landlock rule and
+// cgroup descriptors, and a count that fits the payload does not fit
+// the init, nor does an address space the runtime's arena reservations
+// outgrow (a reservation refused is the runtime's fatal "out of
+// memory", the init dead before exec). So the init applies them itself
+// as its last act before exec — the pids.max of the cgroup it was born
+// into (opened before the pivot takes the host view away, written
+// after hardening), or RLIMIT_NPROC, RLIMIT_NOFILE, and RLIMIT_AS —
+// while CPU time lands with the early rlimits.
 type bounds struct {
 	accounting Accounting
 	cpu        time.Duration   // the CPU bound, which RLIMIT_CPU ends with a kill
@@ -54,16 +54,21 @@ type bounds struct {
 // become rlimits; an anomaly of the hierarchy refuses rather than
 // guessing.
 func selectBounds(ctx context.Context, l Limits, hierarchy *nslinux.Hierarchy) (bounds, error) {
+	if err := checkCPUSeconds(l.CPUSeconds); err != nil {
+		return bounds{}, err
+	}
 	b := bounds{accounting: AccountingNone}
 	if l.CPUSeconds > 0 {
 		b.rlimits = append(b.rlimits, rlimit.Limit{Resource: unix.RLIMIT_CPU, Cur: l.CPUSeconds, Max: l.CPUSeconds})
 		b.cpu = time.Duration(l.CPUSeconds) * time.Second
 	}
 	if l.MaxFiles > 0 {
-		b.rlimits = append(b.rlimits, rlimit.Limit{Resource: unix.RLIMIT_NOFILE, Cur: l.MaxFiles, Max: l.MaxFiles})
+		// Applied late (right before exec) so small valid limits do not
+		// starve Landlock rule opens or pids.max writes during init.
+		b.late = append(b.late, rlimit.Limit{Resource: unix.RLIMIT_NOFILE, Cur: l.MaxFiles, Max: l.MaxFiles})
 	}
 	if l.MemoryBytes == 0 && l.MaxProcs == 0 {
-		if len(b.rlimits) > 0 {
+		if len(b.rlimits) > 0 || len(b.late) > 0 {
 			b.accounting = AccountingRlimits
 		}
 		return b, nil

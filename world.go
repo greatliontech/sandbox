@@ -250,7 +250,11 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 		if err != nil {
 			return treeWorld{}, err
 		}
-		if fi, err := os.Stat(spec.RuntimeDir); err == nil && !fi.IsDir() {
+		fi, err := os.Stat(spec.RuntimeDir)
+		if err != nil {
+			return undeliverable("runtime dir %s: %v", spec.RuntimeDir, err)
+		}
+		if !fi.IsDir() {
 			return undeliverable("runtime dir %s is not a directory", spec.RuntimeDir)
 		}
 		t.runtime = len(binds)
@@ -408,7 +412,7 @@ func unreadable(s string, err error) string {
 // errUntriggered is an automount point not yet triggered: what a
 // lookup there would mount is the map's to say, and the resolution
 // fires none, so the entry is unjudged.
-var errUntriggered = errors.New("an automount not yet triggered, which the resolution does not fire")
+const errUntriggered Error = "an automount not yet triggered, which the resolution does not fire"
 
 // mountBeneath is a mount beneath a directory: its mount point and
 // the spellings its origin has, or the failure to read them.
@@ -547,6 +551,18 @@ func resolveGrant(root, p, what string) (bind, error) {
 	if err != nil {
 		return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
 	}
+	// A file granted under a Root with another name on the host could
+	// be the tree's own file under that name — a hard link into the
+	// tree, which no path can see — so a file grant has one name.
+	if root != "" && !host.IsDir() {
+		n, err := fileLinks(p)
+		if err != nil {
+			return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
+		}
+		if n > 1 {
+			return bind{}, fmt.Errorf("%w: %s %s has %d names on the host; a file granted under a Root has one", ErrUndeliverable, what, p, n)
+		}
+	}
 	if root == "" || !grantsLandInTree {
 		// A grant lands at its host path: canonical, where the mount
 		// table records it; and on a platform where the tree is never
@@ -557,14 +573,6 @@ func resolveGrant(root, p, what string) (bind, error) {
 			return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
 		}
 		return bind{Source: p, Target: target}, nil
-	}
-	// A file granted under a Root with another name on the host could
-	// be the tree's own file under that name — a hard link into the
-	// tree, which no path can see — so a file grant has one name.
-	if !host.IsDir() {
-		if n, err := fileLinks(p); err == nil && n > 1 {
-			return bind{}, fmt.Errorf("%w: %s %s has %d names on the host; a file granted under a Root has one", ErrUndeliverable, what, p, n)
-		}
 	}
 	// Every component of the target, walked from the tree down, must
 	// be a real entry: a symlink anywhere on the way is a target the

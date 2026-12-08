@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -79,8 +80,13 @@ func (i Isolation) String() string {
 	}
 }
 
+// Error is a constant sentinel error returned by sandbox.
+type Error string
+
+func (e Error) Error() string { return string(e) }
+
 // ErrUnsupported is returned when no sandbox backend exists for the platform.
-var ErrUnsupported = errors.New("sandbox: unsupported platform")
+const ErrUnsupported Error = "sandbox: unsupported platform"
 
 // Access is the permission granted on a host path exposed to the sandbox.
 type Access int
@@ -89,6 +95,17 @@ const (
 	ReadOnly Access = iota
 	ReadWrite
 )
+
+func (a Access) String() string {
+	switch a {
+	case ReadOnly:
+		return "read-only"
+	case ReadWrite:
+		return "read-write"
+	default:
+		return "unknown"
+	}
+}
 
 // PathGrant exposes a host path inside the sandbox, at the same
 // absolute path, at the given access level; a read-only grant is
@@ -274,7 +291,7 @@ type Spec struct {
 // reaches sits below Spec.MinTier: "this host cannot do it strongly
 // enough". Nothing has run. The error is a *TierError, so a caller
 // can read the row reached rather than parse the message.
-var ErrWeakerThanRequired = errors.New("sandbox: platform cannot meet required isolation tier")
+const ErrWeakerThanRequired Error = "sandbox: platform cannot meet required isolation tier"
 
 // TierError is a tier refusal as a value: the tier of the row this
 // host reaches, the tier the Spec required, and what the host lacks
@@ -287,6 +304,9 @@ type TierError struct {
 }
 
 func (e *TierError) Error() string {
+	if len(e.Lacking) == 0 {
+		return fmt.Sprintf("%v: this host reaches the %s row; %s required", ErrWeakerThanRequired, e.Reached, e.Required)
+	}
 	return fmt.Sprintf("%v: this host reaches the %s row (%s); %s required", ErrWeakerThanRequired, e.Reached, strings.Join(e.Lacking, "; "), e.Required)
 }
 
@@ -297,7 +317,7 @@ func (e *TierError) Unwrap() error { return ErrWeakerThanRequired }
 // a Root that is not a directory — as distinct from
 // ErrWeakerThanRequired: "this host cannot do what you asked" rather
 // than "this host cannot do it strongly enough".
-var ErrUndeliverable = errors.New("sandbox: intent cannot be delivered on this host")
+const ErrUndeliverable Error = "sandbox: intent cannot be delivered on this host"
 
 // KillExitCode is the exit code (128 + 9) reported for a SIGKILL death
 // on Unix and used on Windows when sandbox terminates a run through
@@ -372,6 +392,14 @@ func New(spec Spec) (Sandbox, error) {
 	if spec.MinTier < None || spec.MinTier > Strong {
 		return nil, fmt.Errorf("sandbox: MinTier %d names no tier (%s through %s)", spec.MinTier, None, Strong)
 	}
+	for _, g := range spec.PathGrants {
+		if g.Access != ReadOnly && g.Access != ReadWrite {
+			return nil, fmt.Errorf("sandbox: PathGrant %q has invalid Access %d (%s or %s)", g.Path, g.Access, ReadOnly, ReadWrite)
+		}
+	}
+	spec.Args = slices.Clone(spec.Args)
+	spec.Env = slices.Clone(spec.Env)
+	spec.PathGrants = slices.Clone(spec.PathGrants)
 	sb, err := newSandbox(spec)
 	if err != nil {
 		return nil, err

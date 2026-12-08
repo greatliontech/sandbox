@@ -3,6 +3,7 @@
 package nslinux
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 
@@ -49,10 +50,10 @@ func DropAllCapabilities() error {
 func lastCap() (int, error) {
 	for c := 0; c < 64; c++ {
 		if _, err := unix.PrctlRetInt(unix.PR_CAPBSET_READ, uintptr(c), 0, 0, 0); err != nil {
-			if c == 0 {
-				return 0, err
+			if c > 0 && errors.Is(err, unix.EINVAL) {
+				return c - 1, nil
 			}
-			return c - 1, nil
+			return 0, err
 		}
 	}
 	return 63, nil
