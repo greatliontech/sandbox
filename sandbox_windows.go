@@ -920,32 +920,95 @@ func aces(acl *windows.ACL) iter.Seq2[*windows.ACE_HEADER, unsafe.Pointer] {
 	}
 }
 
-// allows reports whether the ACL allows every package (ALL
-// APPLICATION PACKAGES) the access in an entry that applies to the
-// object itself, inheriting to what lies beneath where inherit says
-// so: the reading of a descriptor the caller may not write, where
-// the platform's own directories grant every package already.
+// expandFileMask expands Windows generic file access bits (GENERIC_READ,
+// GENERIC_WRITE, GENERIC_EXECUTE, GENERIC_ALL) into their corresponding
+// specific file access bits.
+func expandFileMask(m windows.ACCESS_MASK) windows.ACCESS_MASK {
+	const fileAllAccess = 0x1F01FF // FILE_ALL_ACCESS
+	out := m
+	if m&windows.GENERIC_READ != 0 {
+		out |= windows.FILE_GENERIC_READ
+	}
+	if m&windows.GENERIC_WRITE != 0 {
+		out |= windows.FILE_GENERIC_WRITE
+	}
+	if m&windows.GENERIC_EXECUTE != 0 {
+		out |= windows.FILE_GENERIC_EXECUTE
+	}
+	if m&windows.GENERIC_ALL != 0 {
+		out |= fileAllAccess
+	}
+	return out
+}
+
+// allows reports whether the ACL grants ALL APPLICATION PACKAGES the
+// requested access on the object itself and, when inherit is true, across
+// inherited child containers and objects. Standard Windows system
+// directories such as System32 split ALL APPLICATION PACKAGES across a
+// non-inheriting self ACE and an INHERIT_ONLY_ACE for children, so ACEs
+// are accumulated in order while honoring any preceding DENY ACEs for
+// ALL APPLICATION PACKAGES or Everyone.
 func allows(acl *windows.ACL, access windows.ACCESS_MASK, inherit bool) bool {
 	all, err := windows.CreateWellKnownSid(windows.WinBuiltinAnyPackageSid)
 	if err != nil {
 		return false
 	}
-	generic := windows.ACCESS_MASK(windows.GENERIC_READ | windows.GENERIC_EXECUTE)
-	if access&windows.FILE_WRITE_DATA != 0 {
-		generic |= windows.GENERIC_WRITE
+	world, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		return false
 	}
+	var selfAllow, ciAllow, oiAllow windows.ACCESS_MASK
+	var selfDeny, ciDeny, oiDeny windows.ACCESS_MASK
 	for h, ace := range aces(acl) {
-		if h.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || h.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+		if int(h.AceSize) < int(unsafe.Sizeof(windows.ACCESS_ALLOWED_ACE{})) {
 			continue
 		}
-		a := (*windows.ACCESS_ALLOWED_ACE)(ace)
-		holder := (*windows.SID)(unsafe.Pointer(&a.SidStart))
-		inherits := !inherit || h.AceFlags&windows.CONTAINER_INHERIT_ACE != 0 && h.AceFlags&windows.OBJECT_INHERIT_ACE != 0
-		if holder.Equals(all) && inherits && (a.Mask&access == access || a.Mask&generic == generic || a.Mask&windows.GENERIC_ALL != 0) {
-			return true
+		switch h.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE:
+			// ACCESS_DENIED_ACE and ACCESS_ALLOWED_ACE share the exact same
+			// Win32 layout (Header, Mask, SidStart).
+			a := (*windows.ACCESS_ALLOWED_ACE)(ace)
+			holder := (*windows.SID)(unsafe.Pointer(&a.SidStart))
+			if !holder.Equals(all) && !holder.Equals(world) {
+				continue
+			}
+			mask := expandFileMask(a.Mask)
+			if h.AceFlags&windows.INHERIT_ONLY_ACE == 0 {
+				selfDeny |= mask &^ selfAllow
+			}
+			if h.AceFlags&windows.CONTAINER_INHERIT_ACE != 0 {
+				ciDeny |= mask &^ ciAllow
+			}
+			if h.AceFlags&windows.OBJECT_INHERIT_ACE != 0 {
+				oiDeny |= mask &^ oiAllow
+			}
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+			a := (*windows.ACCESS_ALLOWED_ACE)(ace)
+			holder := (*windows.SID)(unsafe.Pointer(&a.SidStart))
+			if !holder.Equals(all) {
+				continue
+			}
+			mask := expandFileMask(a.Mask)
+			if h.AceFlags&windows.INHERIT_ONLY_ACE == 0 {
+				selfAllow |= mask &^ selfDeny
+			}
+			if h.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0 {
+				if h.AceFlags&windows.CONTAINER_INHERIT_ACE != 0 {
+					ciAllow |= mask &^ ciDeny
+				}
+				if h.AceFlags&windows.OBJECT_INHERIT_ACE != 0 {
+					oiAllow |= mask &^ oiDeny
+				}
+			}
 		}
 	}
-	return false
+	if selfAllow&access != access {
+		return false
+	}
+	if inherit && (ciAllow&access != access || oiAllow&access != access) {
+		return false
+	}
+	return true
 }
 
 // relieve removes the container's entries from the path's security
