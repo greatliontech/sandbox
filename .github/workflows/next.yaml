@@ -1,0 +1,28 @@
+name: Next
+
+# Early-warning Go RC and point-release canary (never blocks Release).
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  next:
+    uses: greatliontech/actions/.github/workflows/go-next.yml@main
+    with:
+      pre: |
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+      short: true
+      short-timeout: 5m
+      full-timeout: 15m
+      job-minutes: 25

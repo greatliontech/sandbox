@@ -1,24 +1,3 @@
-// Package sandbox launches a single process in an OS-enforced sandbox.
-//
-// It is deliberately create-only: it always creates a fresh isolated
-// environment and execs one process into it. It never joins an existing
-// sandbox (no "exec into a running container"). That restriction is what keeps
-// it 100% pure Go on every platform — the single-threaded setns constraint that
-// forces cgo in full container runtimes only applies to *joining* namespaces,
-// never to *creating* them at clone time.
-//
-// The package exposes one cross-platform contract; each GOOS provides the
-// strongest mechanism it can and reports the isolation tier actually achieved
-// via Sandbox.Tier, so a caller is never silently handed a weaker guarantee
-// than it asked for (see Spec.MinTier).
-//
-// Re-exec: pure-Go namespace creation runs the calling binary itself
-// as the sandbox's init — Start re-execs /proc/self/exe with an
-// internal marker in the environment, and this package's init takes
-// over inside the fresh namespaces. Every package init of the calling
-// binary runs there first, in that child, before the takeover. A
-// consumer's init must therefore be free of side effects the marker
-// environment would make wrong (see docs/specs/sandbox.md, Re-exec).
 package sandbox
 
 import (
@@ -36,32 +15,38 @@ import (
 type Isolation int
 
 const (
-	// None: the floor MinTier can state — accept any row. No backend
-	// reports it; sandbox never bare-execs.
+	// None is the floor MinTier can state to accept any row. No backend
+	// reports it because sandbox never bare-execs.
 	None Isolation = iota
-	// Minimal: resource bounds by the strongest accounting the
-	// platform affords — the kernel's where it has one, darwin's
-	// watchdog where it has none — with their accounting reported,
-	// and no security boundary: the world is the caller's own, so a
-	// stated Root, Hostname, read-only grant, or denied network is
-	// refused (ErrUndeliverable), and the lifetime ties are the
-	// weakest — cancellation kills the run's process group, which a
-	// payload can leave with setsid, and caller death reaches the
-	// direct child alone on Linux and nothing on darwin
-	// (docs/specs/sandbox.md, "No orphans"). A run on it states at
-	// least one limit: sandbox never bare-execs.
+	// Minimal enforces resource bounds using the strongest native
+	// accounting the platform affords (cgroups or rlimits on Linux,
+	// Job Objects on Windows, rlimits plus watchdog on macOS) with
+	// accounting reported, and no security boundary. Because the world
+	// remains the caller's own, any stated Root, Hostname, read-only
+	// grant, or denied network is refused with ErrUndeliverable.
+	// Lifetime ties are the weakest: on Linux cancellation kills the
+	// delegated cgroup when placed in one and otherwise the process
+	// group (which a payload can leave with setsid), with caller death
+	// reaching the direct child alone. On macOS cancellation kills the
+	// process group and caller death has no kernel tie. On Windows the
+	// Job Object uses KILL_ON_JOB_CLOSE, but the payload runs as the
+	// caller's user and can escape the Job Object. A Minimal run must
+	// state at least one limit so sandbox never bare-execs.
 	Minimal
-	// OS: an OS-policy security boundary (Landlock, Seatbelt,
-	// AppContainer). On Linux and darwin the row has no namespaces:
-	// it presents no hostname (a stated one is refused,
-	// ErrUndeliverable), it bounds the world to a Root at the tree's
-	// host path rather than at "/" (loading static entrypoints only on
-	// Linux, and Mach-O executables whose libraries are the platform
-	// substrate or image-relative on darwin), and it refuses a
-	// read-only grant without a Root; its kill ties are the Minimal
-	// row's (docs/specs/sandbox.md, the ladder).
+	// OS enforces an OS-policy security boundary (Landlock + seccomp on
+	// Linux, Seatbelt on macOS, AppContainer on Windows). None of these
+	// rows provide a UTS namespace, so a stated Hostname is refused
+	// with ErrUndeliverable. Under a Root, the tree is bounded at its
+	// host path rather than pivoted to "/" (requiring static
+	// entrypoints on Linux and Mach-O executables whose libraries are
+	// substrate or image-relative on macOS). Read-only grants require a
+	// Root on Linux and macOS. Kill ties match Minimal on Linux and
+	// macOS, while on Windows the AppContainer prevents the payload
+	// from escaping its KILL_ON_JOB_CLOSE Job Object.
 	OS
-	// Strong: a kernel-enforced boundary (Linux namespaces).
+	// Strong enforces a kernel namespace boundary (Linux user, mount,
+	// PID, IPC, UTS, and optional network namespaces with pivot_root,
+	// capability drop, seccomp, and no_new_privs).
 	Strong
 )
 
@@ -108,18 +93,19 @@ func (a Access) String() string {
 }
 
 // PathGrant exposes a host path inside the sandbox, at the same
-// absolute path, at the given access level; a read-only grant is
+// absolute path, at the given access level. A read-only grant is
 // read-only throughout, submounts included, and needs a row that can
-// make a path read-only — the Minimal row refuses one
-// (ErrUndeliverable). Under a stated Root the
+// enforce read-only access (the Minimal row refuses one with
+// ErrUndeliverable). On Linux and macOS, under a stated Root the
 // path must already exist in the tree as the same kind of entry
 // (directory or file), reached through no symlink at any component —
 // the tree is the caller's to shape, and a grant with nowhere to land
 // is an undeliverable intent (ErrUndeliverable), never a silent
-// omission. Grants may not overlap one another or RuntimeDir: two
-// intents over one path have no single delivery. A file granted
-// under a Root has one name on the host: a second name could be the
-// tree's own file (a hard link), which no path can see.
+// omission. On Windows, grants land at their host paths with no entry
+// required in the tree. Grants may not overlap one another or
+// RuntimeDir: two intents over one path have no single delivery. A
+// file granted under a Root has one name on the host: a second name
+// could be the tree's own file (a hard link), which no path can see.
 type PathGrant struct {
 	Path   string
 	Access Access
@@ -128,42 +114,37 @@ type PathGrant struct {
 // Limits are resource caps applied to the sandboxed process. Zero means
 // unlimited for that dimension. A backend maps them to the strongest
 // native accounting the selected row admits (docs/specs/sandbox.md,
-// "Bounded means bounded") and reports which one enforced them
-// (Stats.Accounting); it never rounds a cap silently — a cap it
-// cannot enforce refuses Start.
+// "Bounded means bounded") and reports which mechanism enforced them
+// via Stats.Accounting. It never rounds a cap silently and refuses Start
+// when a stated bound cannot be enforced.
 type Limits struct {
-	// MemoryBytes caps memory: memory.max of the sandbox's own cgroup
-	// under cgroups, with swap closed to it (memory.swap.max 0) so the
-	// cap is the whole of what the process holds — the payload is
-	// killed at the bound; a kernel accounting no swap yet able to
-	// hold it cannot close it and the run is accounted by rlimits
-	// instead; RLIMIT_AS
-	// under rlimits, which caps address space rather than use — a
-	// runtime that reserves more address space than the cap (a Go
-	// binary reserves well over 64 MiB) is refused at its very start,
-	// loudly; on darwin, whose kernel refuses every memory rlimit to
-	// an unprivileged process, the physical footprint of the run's
-	// process group sampled by the watchdog (the platform's own
-	// measure of what a process costs, anonymous and compressed pages
-	// included, file-backed pages not), the group killed past the
-	// bound. Which of them enforced it is reported (Stats.Accounting).
+	// MemoryBytes caps memory. On Linux cgroups it sets memory.max with
+	// swap closed (memory.swap.max = 0) so the cap covers all memory
+	// held by the run, falling back to RLIMIT_AS when cgroups are
+	// unavailable or when swap accounting is unavailable on a kernel
+	// that can hold swap (RLIMIT_AS caps virtual address space, so
+	// runtimes reserving more than the cap fail loudly at startup). On
+	// Windows it configures a Job Object memory limit that kills on
+	// violation. On macOS, where the kernel refuses RLIMIT_AS,
+	// RLIMIT_DATA, and RLIMIT_RSS with EINVAL for unprivileged
+	// processes, the watchdog samples the process group's physical
+	// footprint (anonymous and compressed pages) and kills past the
+	// bound. Stats.Accounting reports which mechanism applied.
 	MemoryBytes uint64
-	// CPUSeconds caps CPU time: RLIMIT_CPU on every row, which Linux
-	// ends with a kill at the limit and darwin with SIGXCPU, a signal
-	// a payload may handle — so on darwin the watchdog's sample of
-	// the group's CPU time kills behind it.
+	// CPUSeconds caps CPU time. Unix rows apply RLIMIT_CPU (Linux kills
+	// at the limit, while macOS delivers catchable SIGXCPU so the
+	// watchdog also kills behind it). Windows enforces CPU time via a
+	// watchdog over the Job Object's total user and kernel CPU time,
+	// backed by JOB_OBJECT_LIMIT_JOB_TIME.
 	CPUSeconds uint64
-	MaxFiles   uint64 // open file descriptors (rlimits on every row)
-	// MaxProcs caps the process and thread count: pids.max of the
-	// sandbox's own cgroup under cgroups; RLIMIT_NPROC under rlimits,
-	// which current kernels count within the sandbox's user namespace
-	// (older ones over every task of the user, the host's included, so
-	// a value below that count refuses the payload its first thread);
-	// on darwin, whose process rlimit counts every process of the
-	// user, the threads of the run's processes summed by the
-	// watchdog (every process has at least one), the run killed past
-	// the bound. Which of them enforced it is
-	// reported (Stats.Accounting).
+	MaxFiles   uint64 // open file descriptors (rlimits on Unix, refused on Windows)
+	// MaxProcs caps the process and thread count. Linux cgroups enforce
+	// pids.max and fall back to RLIMIT_NPROC (scoped to the user
+	// namespace on modern kernels, or per-UID on older kernels).
+	// Windows enforces JOB_OBJECT_LIMIT_ACTIVE_PROCESS on the Job
+	// Object. macOS sums thread counts across the run's process group
+	// via the watchdog and kills past the bound. Stats.Accounting
+	// reports which mechanism applied.
 	MaxProcs uint64
 }
 
@@ -181,15 +162,15 @@ const (
 	AccountingCgroups
 	// AccountingJobObject: a Windows Job Object.
 	AccountingJobObject
-	// AccountingWatchdog: the sandbox's own sampling of the kernel's
-	// per-process readings over the run's process group, the group
-	// killed at the bound — darwin's memory, CPU and process bounds,
-	// whose kernel refuses every memory rlimit to an unprivileged
-	// process, delivers the CPU limit as a signal a payload may
-	// handle, and counts the user's processes rather than the run's;
-	// the bound is exceeded by at most what the group can take in one
-	// sampling interval, and the kill is counted by the bound that
-	// made it (docs/specs/sandbox.md, "Bounded means bounded").
+	// AccountingWatchdog samples the kernel's per-process readings over
+	// the run's process group and kills the group at the bound. macOS
+	// uses it for memory, CPU, and process bounds because the kernel
+	// refuses unprivileged memory rlimits with EINVAL, delivers CPU
+	// limits as a catchable signal, and scopes process rlimits to the
+	// whole user. The bound is exceeded by at most what the group can
+	// consume in one WatchdogInterval, and kills are recorded on the
+	// corresponding Stats counter (docs/specs/sandbox.md, "Bounded
+	// means bounded").
 	AccountingWatchdog
 )
 
@@ -222,10 +203,11 @@ type Spec struct {
 	// — under a Root, a tree-absolute path resolved inside the tree.
 	Exec string
 	Args []string
-	// Env is the process environment. nil inherits the host's (minus
-	// internal variables) when no Root is stated; under a Root the
-	// world is exactly the tree and the grants, and nil means an empty
-	// environment — nothing of the host leaks in unstated.
+	// Env is the process environment. A nil slice inherits the host's
+	// environment (minus internal variables) when no Root is stated.
+	// Under a Root the world is strictly the tree and grants, so nil
+	// means an empty environment and nothing of the host leaks in
+	// unstated.
 	Env []string
 
 	// WorkDir is the working directory for the process (inside the sandbox).
@@ -258,28 +240,27 @@ type Spec struct {
 	// mechanism set is bounds, at least one must be stated.
 	Limits Limits
 
-	// RuntimeDir is a host directory the transport socket/pipe lives in; it is
-	// made reachable, read-write, from inside the sandbox at the same path so
-	// the host and the process can rendezvous across the boundary. Under a
-	// stated Root the path must exist in the tree as a directory, like a
-	// PathGrant.
+	// RuntimeDir is a host directory where the transport socket or pipe
+	// lives. It is exposed read-write inside the sandbox at the same
+	// path so host and payload can rendezvous across the boundary. On
+	// Linux and macOS under a stated Root, the path must exist in the
+	// tree as a directory, like a PathGrant. On Windows it lands at its
+	// host path with no entry required in the tree.
 	RuntimeDir string
 
-	// Hostname sets the sandbox's hostname, at most 64 bytes. A row
-	// with no hostname of its own to present — one without a UTS
-	// namespace: the Linux OS row, Minimal — refuses a stated one
-	// (ErrUndeliverable); it is never an omission. Reach names the
-	// row ahead, so a caller states a hostname only where it can be
-	// presented.
+	// Hostname sets the sandbox's hostname, at most 64 bytes. Any row
+	// without a UTS namespace (Linux OS, macOS OS, Windows OS, and all
+	// Minimal rows) refuses a stated hostname with ErrUndeliverable
+	// rather than silently omitting it. Callers can inspect Reach first
+	// and state a hostname only when the selected row supports one.
 	Hostname string
 
 	// MinTier is the weakest isolation the caller will accept, None
-	// through Strong: New refuses any other value. Start fails with
-	// ErrWeakerThanRequired — a *TierError carrying the row reached
-	// and what the host lacks — before anything runs, if the row this
-	// host reaches sits below it. The zero value, None, accepts any
-	// row; admitting Minimal is informed consent to its weaker
-	// lifetime ties (Minimal).
+	// through Strong. New refuses any other value. Start fails with
+	// ErrWeakerThanRequired (a *TierError carrying the row reached and
+	// what the host lacks) before anything runs if the host's row sits
+	// below MinTier. The zero value (None) accepts any row, including
+	// Minimal with its weaker lifetime ties.
 	MinTier Isolation
 
 	Stdin  io.Reader
@@ -334,24 +315,20 @@ type ExitStatus struct {
 }
 
 // Stats are the run's accounting facts: which mechanism enforced the
-// memory and process-count limits — the CPU-time and open-files
-// limits are rlimits on every row, so a CPU-time death is
-// RLIMIT_CPU's, or on darwin the watchdog's behind it — and, where
-// the mechanism keeps counters (cgroups, the watchdog), the peak
-// memory use and the bound enforcements that happened: processes the
-// memory bound killed (the watchdog's one kill of the group), forks
-// the process bound refused, the kill by the CPU bound — the
-// watchdog's on darwin; on Linux the kernel's at RLIMIT_CPU, told
-// by the dead process's own CPU time at the bound — and the
-// watchdog's kill by the process bound, so that a bound-exceeded
-// death is attributable on every row delivered (a memory or process
-// rlimit refuses the payload alone, an allocation or a fork, and
-// kills nothing). Zero counters under rlimits otherwise mean the
-// mechanism does not count, not that nothing happened; a zero peak
-// under cgroups on a kernel before 5.19 means the kernel keeps no
-// peak. On darwin the peak is the group's physical footprint summed:
-// the platform's own measure of what a process costs, anonymous and
-// compressed pages included, file-backed pages not.
+// stated Limits (cgroups, rlimits, Windows Job Object, macOS watchdog,
+// or none when no limits were stated) along with peak memory usage and
+// bound enforcement counters where the mechanism tracks them.
+// MemoryKills counts processes killed by the memory bound, ForksRefused
+// counts fork or process-creation failures at the process bound,
+// CPUKills counts kills by the CPU bound (tracked on Linux under both
+// cgroups and rlimits via the dead process's CPU clock at RLIMIT_CPU,
+// and via the watchdog on macOS and Windows), and ProcessKills counts
+// watchdog kills for exceeding the process/thread bound. Under rlimits,
+// zero MemoryPeakBytes, MemoryKills, and ForksRefused mean rlimits
+// refuse allocations or forks without exposing counts rather than that
+// no refusal occurred, and a zero peak under cgroups on kernels before
+// 5.19 means memory.peak is not exposed. On macOS, MemoryPeakBytes is
+// the summed physical footprint of the process group.
 type Stats struct {
 	Accounting      Accounting
 	MemoryPeakBytes uint64
@@ -371,7 +348,7 @@ type Sandbox interface {
 	// orphans").
 	Start(ctx context.Context) error
 	// Wait blocks until the process exits. A non-zero exit is reported in the
-	// ExitStatus with a nil error; only failures to wait return an error.
+	// ExitStatus with a nil error. Only failures to wait return an error.
 	Wait() (ExitStatus, error)
 	// Signal sends a signal to the sandboxed process.
 	Signal(sig os.Signal) error
@@ -418,14 +395,15 @@ func New(spec Spec) (Sandbox, error) {
 // answer is the selection alone: MinTier is not consulted (a row
 // below it is Start's refusal), nothing of the world is resolved,
 // and the tier a run reports is derived from what applied, never
-// from this answer. Reading the selection is the probe: the first
-// read in a process re-execs the calling binary as a probe child,
-// so the Re-exec clause's constraint on a consumer's package init
-// governs this call as it governs Start, and a probe the context
-// ends is an error, not an answer. A caller whose intent depends on
-// the row — a hostname only a row with a UTS namespace presents —
-// states it against the answer. A platform with no backend reports
-// ErrUnsupported.
+// from this answer. Reading the selection is the probe: on Linux and
+// macOS the first read in a process re-execs the calling binary as a
+// probe child, so the Re-exec clause's constraint on a consumer's
+// package init governs this call as it governs Start (Windows probes
+// with a suspended system child without re-execing the caller binary),
+// and a probe the context ends is an error, not an answer. A caller
+// whose intent depends on the row — a hostname only a row with a UTS
+// namespace presents — states it against the answer. A platform with
+// no backend reports ErrUnsupported.
 func Reach(ctx context.Context, spec Spec) (Isolation, []string, error) {
 	return reach(ctx, spec)
 }

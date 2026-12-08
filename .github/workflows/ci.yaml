@@ -6,6 +6,9 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
@@ -21,11 +24,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      # The Strong row needs unprivileged user namespaces; Ubuntu 24.04
+      # The Strong row needs unprivileged user namespaces. Ubuntu 24.04
       # restricts them through AppArmor for unconfined programs, which
       # the live tests would otherwise skip past. A host without the
-      # knob has no such restriction; a host with it that refuses the
-      # write fails here, rather than letting every Strong-row arm skip.
+      # knob has no such restriction, and a host with it that refuses the
+      # write fails here rather than letting every Strong-row arm skip.
       - name: Allow unprivileged user namespaces
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -33,16 +36,31 @@ jobs:
           else
             echo "no AppArmor user-namespace restriction on this host"
           fi
+      - name: Verify gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go build ./...
-      - run: GOOS=freebsd go vet ./... # the fallback of a platform with no row, its tests included
-      - run: go vet ./...
-      - run: go test ./... -count=1 -timeout=20m
-      # The Strong row's arms, and the cgroup arms — placement, the
-      # vacated delegated cgroup, the counters, swap closed to the run
-      # — which run only under a delegated subtree: this leg demands
-      # both rather than letting them skip, so a runner that cannot
-      # create user namespaces or delegate fails here, loudly.
-      - name: Live Strong-row and cgroup arms under a delegated scope
+      - name: Cross-OS vet matrix
+        run: |
+          for target in \
+            linux/amd64 linux/arm64 linux/386 linux/arm \
+            darwin/arm64 darwin/amd64 \
+            windows/amd64 windows/arm64 windows/386 \
+            freebsd/amd64; do
+            os=${target%/*}
+            arch=${target#*/}
+            echo "vet $os/$arch"
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go vet ./...
+          done
+      # Exercise the Linux rlimits fallback arms outside a delegated
+      # cgroup scope so RLIMIT_AS and RLIMIT_NPROC paths stay live in CI.
+      - name: Non-delegated Linux rlimits fallback arms
+        run: go test -race -count=1 -timeout=10m -run '^Test(MemoryBound|MemoryBoundRlimitsRefusesAllocation|ProcessBound)$' .
+      # The cgroup arms (placement, the vacated delegated cgroup, the
+      # counters, swap closed to the run) run only under a delegated
+      # subtree, while Strong-row and Landlock arms also execute here
+      # with all three capabilities demanded so a missing host feature
+      # fails loudly rather than skipping.
+      - name: Live Strong-row, Landlock, and cgroup arms under a delegated scope
         run: systemd-run --user --scope -q -p Delegate=yes env SANDBOX_TEST_REQUIRE_USERNS=1 SANDBOX_TEST_REQUIRE_CGROUPS=1 SANDBOX_TEST_REQUIRE_LANDLOCK=1 go test ./... -count=1 -race -timeout=20m
 
   # The darwin row on the macOS runners: the OS row demanded, so a

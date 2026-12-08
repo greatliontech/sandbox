@@ -1,0 +1,9 @@
+# Local mutation-testing and benchmark artifacts
+.gomutant/
+benchmarks/
+
+# Build, test, and profile outputs
+*.test
+*.out
+*.prof
+*.pprof

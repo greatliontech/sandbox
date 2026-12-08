@@ -42,5 +42,5 @@ func TestAutomountMarked(t *testing.T) {
 	}
 }
 
-func specOf(sb Sandbox) Spec     { return sb.(*darwinSandbox).spec }
+func specOf(sb Sandbox) Spec         { return sb.(*darwinSandbox).spec }
 func sampleTransientProbeErr() error { return syscall.EMFILE }
