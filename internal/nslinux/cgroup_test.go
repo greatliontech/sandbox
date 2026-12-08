@@ -179,6 +179,33 @@ func TestParseSelfCgroupNoV2Entry(t *testing.T) {
 	}
 }
 
+func TestParseSelfCgroupRejectsUnsafePaths(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"traversal", "0::/../escape\n"},
+		{"dot segment", "0::/a/./b\n"},
+		{"empty segment", "0::/a//b\n"},
+		{"relative", "0::rel/path\n"},
+		{"nul byte", "0::/a\x00b\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseSelfCgroup([]byte(tc.data)); !errors.Is(err, ErrNoAncestryBase) {
+				t.Fatalf("parseSelfCgroup(%q) err = %v, want ErrNoAncestryBase", tc.data, err)
+			}
+		})
+	}
+	// Leading whitespace before "0::" is malformed, while trailing spaces in
+	// a valid cgroup directory name must be preserved rather than trimmed.
+	if _, err := parseSelfCgroup([]byte(" 0::/ok\n")); err == nil {
+		t.Fatal("parseSelfCgroup accepted leading whitespace before 0::")
+	}
+	if got, err := parseSelfCgroup([]byte("0::/dir with space \r\n")); err != nil || got != "/dir with space " {
+		t.Fatalf("parseSelfCgroup trailing space = (%q, %v), want (%q, nil)", got, err, "/dir with space ")
+	}
+}
+
 func TestCreateAtSelfWhenItAcceptsControllers(t *testing.T) {
 	h := fixtureHierarchy(t, "/a")
 	subtreeControl(t, filepath.Join(h.Root, "a"), "memory\n")

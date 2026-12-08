@@ -116,7 +116,7 @@ func (h *Hierarchy) SelfDir() (string, error) {
 // wrap ErrNoAncestryBase so callers fall back cleanly to rlimits.
 func parseSelfCgroup(data []byte) (string, error) {
 	for line := range bytes.Lines(data) {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(string(line)), "0::"); ok {
+		if rest, ok := strings.CutPrefix(strings.TrimRight(string(line), "\r\n"), "0::"); ok {
 			if !validCgroupRelPath(rest) {
 				return "", fmt.Errorf("cgroup: v2 membership %q lies outside hierarchy root: %w", rest, ErrNoAncestryBase)
 			}
@@ -127,7 +127,7 @@ func parseSelfCgroup(data []byte) (string, error) {
 }
 
 func validCgroupRelPath(rel string) bool {
-	if !strings.HasPrefix(rel, "/") {
+	if !strings.HasPrefix(rel, "/") || strings.ContainsRune(rel, 0) {
 		return false
 	}
 	if rel == "/" {

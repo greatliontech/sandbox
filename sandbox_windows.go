@@ -456,6 +456,9 @@ func (s *windowsSandbox) stream(i int, v any) (windows.Handle, []io.Closer, erro
 func envBlock(env []string) ([]uint16, error) {
 	var block []uint16
 	for _, kv := range env {
+		if kv == "" {
+			return nil, fmt.Errorf("%w: empty environment entry", ErrUndeliverable)
+		}
 		u, err := windows.UTF16FromString(kv)
 		if err != nil {
 			return nil, fmt.Errorf("%w: environment entry %q: %v", ErrUndeliverable, kv, err)

@@ -208,3 +208,34 @@ func TestReadOnlySubtreeRefusesUnlistedPath(t *testing.T) {
 		t.Fatalf("readOnlySubtree(unlisted) = %v, want the refusal", err)
 	}
 }
+
+func TestMountSubtreeCyclicParentTerminates(t *testing.T) {
+	// Self-parented root and mutual parent cycles must terminate without looping.
+	for _, tc := range []struct {
+		name string
+		info string
+		path string
+		want []string
+	}{
+		{
+			name: "self-parented root",
+			info: "10 10 0:1 / / rw - tmpfs tmpfs rw\n11 10 0:2 / /sub rw - tmpfs tmpfs rw\n",
+			path: "/",
+			want: []string{"/", "/sub"},
+		},
+		{
+			name: "two-node cycle",
+			info: "1 2 0:1 / /a rw - tmpfs tmpfs rw\n2 1 0:1 / /a/b rw - tmpfs tmpfs rw\n",
+			path: "/a",
+			want: []string{"/a", "/a/b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := ParseMountinfo([]byte(tc.info))
+			got := mountSubtree([]byte(tc.info), tc.path, idsByPoint(recs))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("mountSubtree(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}

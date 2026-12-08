@@ -165,6 +165,9 @@ const grantsLandInTree = false
 // process could not read. The resolved path is the cleaned one: the
 // platform follows the links itself.
 func resolveInTree(root, p string) (os.FileInfo, string, error) {
+	if strings.ContainsRune(p, 0) {
+		return nil, "", &os.PathError{Op: "stat", Path: p, Err: os.ErrInvalid}
+	}
 	rel := path.Clean("/" + filepath.ToSlash(p))
 	host := filepath.Join(root, filepath.FromSlash(rel))
 	final, err := canonical(host)

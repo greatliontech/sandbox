@@ -40,11 +40,15 @@ func TestWindowsProbeHostHonorsCancelledContext(t *testing.T) {
 	}
 }
 
-// TestWindowsNULByteReturnsUndeliverable verifies that NUL bytes in
-// environment entries fail with ErrUndeliverable.
+// TestWindowsNULByteReturnsUndeliverable verifies that NUL bytes and empty
+// strings in environment entries fail with ErrUndeliverable rather than
+// truncating subsequent entries.
 func TestWindowsNULByteReturnsUndeliverable(t *testing.T) {
 	if _, err := envBlock([]string{"BAD=a\x00b"}); !errors.Is(err, ErrUndeliverable) {
 		t.Fatalf("envBlock(NUL) = %v, want ErrUndeliverable", err)
+	}
+	if _, err := envBlock([]string{"A=1", "", "B=2"}); !errors.Is(err, ErrUndeliverable) {
+		t.Fatalf("envBlock(empty entry) = %v, want ErrUndeliverable", err)
 	}
 }
 

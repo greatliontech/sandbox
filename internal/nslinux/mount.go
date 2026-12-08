@@ -326,6 +326,9 @@ func (m *Mounts) descends(r Mount, ancestor int) bool {
 		if r.ID == ancestor {
 			return true
 		}
+		if r.Parent == r.ID {
+			return false
+		}
 		i, ok := m.index[r.Parent]
 		if !ok {
 			return false
@@ -348,12 +351,19 @@ func (m *Mounts) subtree(path string) []string {
 		children[r.Parent] = append(children[r.Parent], r)
 	}
 	var out []string
+	seen := map[int]bool{top.ID: true}
 	queue := []Mount{*top}
 	for len(queue) > 0 {
 		r := queue[0]
 		queue = queue[1:]
 		out = append(out, r.Point)
-		queue = append(queue, children[r.ID]...)
+		for _, c := range children[r.ID] {
+			if seen[c.ID] {
+				continue
+			}
+			seen[c.ID] = true
+			queue = append(queue, c)
+		}
 	}
 	return out
 }
