@@ -75,6 +75,13 @@ func LandlockRead() uint64 {
 // LandlockExecute is the right to execute files under a path.
 func LandlockExecute() uint64 { return unix.LANDLOCK_ACCESS_FS_EXECUTE }
 
+// LandlockDeviceRW is the read/write right granted to the basic
+// execution pseudo-devices (/dev/{null,zero,full,random,urandom}):
+// reading and writing data only, never execute or device ioctl.
+func LandlockDeviceRW() uint64 {
+	return unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE
+}
+
 // LandlockScopesIPC reports whether ABI abi confines a domain's
 // abstract unix sockets and signals to the domain.
 func LandlockScopesIPC(abi int) bool { return abi >= 6 }

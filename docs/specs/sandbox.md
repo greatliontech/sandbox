@@ -75,8 +75,25 @@ independent by design.
   world: it may read exactly that tree, the granted paths, and the
   platform's execution substrate — what every process on that
   platform necessarily reaches to run, as the platform's own
-  baseline for a sandboxed process defines it: nothing on Linux; on
-  darwin what Apple's `system.sb` admits — dyld and the shared
+  baseline for a sandboxed process defines it: on Linux, on the
+  `Strong` row, the sandbox's own isolated PID-namespace `/proc`
+  (mounted read-only, `nosuid,nodev,noexec`, exposing only the
+  sandbox's own PID namespace and never host processes) and a
+  read-only `/dev` carrying only the five standard pseudo-devices
+  (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+  `/dev/urandom`, each bind-mounted read-only, `nosuid,noexec`, so
+  device I/O succeeds while inode mutations such as `chmod` fail
+  with `EROFS`), staged over an in-memory `tmpfs` without writing
+  to `Root` when `Root` lacks `/proc` or `/dev`, and on the `OS`
+  row, read/write access to those five pseudo-devices while host
+  `/proc` remains denied — refusing as undeliverable a `Strong`-row
+  `Root` whose `/proc` or `/dev` entry is a symlink or
+  non-directory, a `Strong`-row entrypoint at or beneath `/proc` or
+  `/dev` or working directory beneath `/proc` or `/dev`, or (on
+  either Linux row) any grant or rendezvous directory targeting
+  `/proc`, `/dev`, or beneath either (or, on the `OS` row, whose
+  host entry overlaps any of the five substrate devices); on darwin
+  what Apple's `system.sb` admits — dyld and the shared
   cache, reads under `/System`, `/usr/lib`, `/usr/share` and
   `/Library/Apple`, the timezone database, the passwd and services
   files, the basic devices, the kernel's sysctl facts, the system

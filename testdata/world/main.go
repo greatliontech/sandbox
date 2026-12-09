@@ -111,6 +111,63 @@ func main() {
 
 	host, _ := os.ReadFile("/proc/sys/kernel/hostname")
 	fmt.Printf("proc-hostname=%q\n", strings.TrimSpace(string(host)))
+	// /proc/self/comm is writable by an unprivileged capability-dropped
+	// process on a read-write procfs, so EROFS proves MS_RDONLY.
+	fmt.Printf("proc-write=%v\n", errno(os.WriteFile("/proc/self/comm", []byte("x"), 0o644)))
+	if exe, err := os.Readlink("/proc/self/exe"); err == nil {
+		fmt.Printf("proc-exe=%s\n", exe)
+	} else {
+		fmt.Printf("proc-exe=err:%v\n", errno(err))
+	}
+	if procEnts, err := os.ReadDir("/proc"); err == nil {
+		var pids []string
+		for _, pe := range procEnts {
+			name := pe.Name()
+			if len(name) > 0 && name[0] >= '0' && name[0] <= '9' {
+				pids = append(pids, name)
+			}
+		}
+		sort.Strings(pids)
+		fmt.Println("proc-pids=" + strings.Join(pids, ","))
+	} else {
+		fmt.Printf("proc-pids=err:%v\n", errno(err))
+	}
+	if devEnts, err := os.ReadDir("/dev"); err == nil {
+		var dnames []string
+		for _, de := range devEnts {
+			dnames = append(dnames, de.Name())
+		}
+		sort.Strings(dnames)
+		fmt.Println("dev-entries=" + strings.Join(dnames, ","))
+	} else {
+		fmt.Printf("dev-entries=err:%v\n", errno(err))
+	}
+	if f, err := os.Open("/dev/urandom"); err == nil {
+		var b [8]byte
+		n, rerr := f.Read(b[:])
+		f.Close()
+		if rerr == nil && n == len(b) {
+			fmt.Println("dev-urandom=ok")
+		} else {
+			fmt.Printf("dev-urandom=err:%v\n", errno(rerr))
+		}
+	} else {
+		fmt.Printf("dev-urandom=%v\n", errno(err))
+	}
+	if f, err := os.OpenFile("/dev/null", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666); err == nil {
+		_, werr := f.Write([]byte("discard"))
+		f.Close()
+		fmt.Printf("dev-null-write=%v\n", errno(werr))
+	} else {
+		fmt.Printf("dev-null-write=%v\n", errno(err))
+	}
+	fmt.Printf("dev-null-chmod=%v\n", errno(os.Chmod("/dev/null", 0o600)))
+	fmt.Printf("dev-dir-write-err=%v\n", os.WriteFile("/dev/probe", []byte("x"), 0o644) != nil)
+	if _, err := os.Open("/dev/kmsg"); err == nil {
+		fmt.Println("dev-kmsg=ok")
+	} else {
+		fmt.Printf("dev-kmsg=%v\n", errno(err))
+	}
 
 	fmt.Printf("write-root-err=%v\n", os.WriteFile("/probe", []byte("x"), 0o644) != nil)
 	fmt.Printf("mkdir-root-err=%v\n", os.Mkdir("/probe-dir", 0o755) != nil)
@@ -144,9 +201,9 @@ func main() {
 		fmt.Printf("tree-read=%q err=%v\n", string(b), err != nil)
 		fmt.Printf("tree-write-err=%v\n", os.WriteFile(tree+"/probe", []byte("x"), 0o644) != nil)
 	}
-	// The host's own /proc, which no world under a Root holds: absent
-	// where the tree is at "/", denied where an allowlist bounds the
-	// world at its host paths, readable where nothing bounds it.
+	// /proc visibility: isolated read-only PID-namespace procfs where the
+	// tree is pivoted at "/", denied where an allowlist bounds the world
+	// at its host paths, readable where nothing bounds it.
 	_, procErr := os.ReadFile("/proc/self/stat")
 	fmt.Printf("proc-read=%v\n", errno(procErr))
 

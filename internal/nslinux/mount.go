@@ -25,6 +25,134 @@ func PrivatizeMounts() error {
 	return nil
 }
 
+// LinuxDevices names the five standard pseudo-devices exposed as
+// Linux's minimal execution substrate under a Root.
+var LinuxDevices = []string{"null", "zero", "full", "random", "urandom"}
+
+// StageRoot overmounts root with a private in-memory tmpfs carrying
+// read-only binds of root's original top-level entries (recreating
+// symlinks verbatim and skipping any pre-existing proc/dev entries),
+// plus fresh /proc and /dev mountpoint directories, without writing a
+// single byte to root on disk. Kernel preconditions: CAP_SYS_ADMIN in
+// the owning user namespace, private mount propagation, and root is a
+// canonical directory whose /proc and /dev (if present) are real
+// directories.
+func StageRoot(root string) error {
+	srcFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("stage root: open %s: %w", root, err)
+	}
+	defer unix.Close(srcFD)
+
+	fdPath := fmt.Sprintf("/proc/self/fd/%d", srcFD)
+	entries, err := os.ReadDir(fdPath)
+	if err != nil {
+		return fmt.Errorf("stage root: readdir %s: %w", root, err)
+	}
+
+	if err := unix.Mount("tmpfs", root, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=4m,mode=0755"); err != nil {
+		return fmt.Errorf("stage root: tmpfs %s: %w", root, err)
+	}
+
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == "proc" || name == "dev" {
+			continue
+		}
+		src := fdPath + "/" + name
+		dst := filepath.Join(root, name)
+		fi, err := os.Lstat(src)
+		if err != nil {
+			return fmt.Errorf("stage root: lstat %s: %w", name, err)
+		}
+		mode := fi.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(src)
+			if err != nil {
+				return fmt.Errorf("stage root: readlink %s: %w", name, err)
+			}
+			if err := os.Symlink(target, dst); err != nil {
+				return fmt.Errorf("stage root: symlink %s: %w", name, err)
+			}
+		case mode.IsDir():
+			if err := os.Mkdir(dst, 0o755); err != nil {
+				return fmt.Errorf("stage root: mkdir %s: %w", name, err)
+			}
+			if err := BindMount(src, dst); err != nil {
+				return fmt.Errorf("stage root: %w", err)
+			}
+			if err := RemountReadOnlyBoundTree(dst, "/proc/self/mountinfo"); err != nil {
+				return fmt.Errorf("stage root: %w", err)
+			}
+		default:
+			f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o444)
+			if err != nil {
+				return fmt.Errorf("stage root: create %s: %w", name, err)
+			}
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("stage root: close %s: %w", name, err)
+			}
+			if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
+				return fmt.Errorf("stage root: bind %s: %w", name, err)
+			}
+			if err := remountReadOnly(dst); err != nil {
+				return fmt.Errorf("stage root: %w", err)
+			}
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "proc"), 0o555); err != nil {
+		return fmt.Errorf("stage root: mkdir proc: %w", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "dev"), 0o755); err != nil {
+		return fmt.Errorf("stage root: mkdir dev: %w", err)
+	}
+	return nil
+}
+
+// MountSubstrate mounts the Linux execution substrate inside root:
+// a read-only tmpfs at <root>/dev carrying bind-mounts of LinuxDevices
+// (/dev/{null,zero,full,random,urandom}) and a read-only PID-namespace
+// procfs at <root>/proc. Writes nothing to root on disk. Kernel
+// preconditions: CAP_SYS_ADMIN in the owning user namespace, fresh PID
+// namespace, private mount propagation, and existing /proc and /dev
+// directories in root.
+func MountSubstrate(root string) error {
+	devDir := filepath.Join(root, "dev")
+	if err := unix.Mount("tmpfs", devDir, "tmpfs", unix.MS_NOSUID|unix.MS_NOEXEC, "size=64k,mode=0755"); err != nil {
+		return fmt.Errorf("substrate: mount /dev tmpfs: %w", err)
+	}
+	for _, name := range LinuxDevices {
+		dst := filepath.Join(devDir, name)
+		f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o444)
+		if err != nil {
+			return fmt.Errorf("substrate: create /dev/%s: %w", name, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("substrate: close /dev/%s: %w", name, err)
+		}
+		if err := unix.Mount("/dev/"+name, dst, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("substrate: bind /dev/%s: %w", name, err)
+		}
+		locked, err := lockedMountFlags(dst)
+		if err != nil {
+			return fmt.Errorf("substrate: flags /dev/%s: %w", name, err)
+		}
+		flags := unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NOEXEC | locked
+		if err := unix.Mount("", dst, "", uintptr(flags), ""); err != nil {
+			return fmt.Errorf("substrate: remount /dev/%s read-only: %w", name, err)
+		}
+	}
+	if err := unix.Mount("", devDir, "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("substrate: remount /dev read-only: %w", err)
+	}
+	procDir := filepath.Join(root, "proc")
+	if err := unix.Mount("proc", procDir, "proc", unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("substrate: mount /proc: %w", err)
+	}
+	return nil
+}
+
 // BindMount recursively bind-mounts source onto target. Kernel
 // preconditions: CAP_SYS_ADMIN in the mount namespace's owning user
 // namespace; target must exist (a directory for a directory source, a
