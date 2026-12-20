@@ -75,6 +75,15 @@ func resolveInTree(root, p string) (os.FileInfo, string, error) {
 // target re-rooted at the tree and ".." clamped at it, with the
 // kernel's own bound on chained links. root must be canonical.
 func statInTree(root, p string) (os.FileInfo, string, error) {
+	return walkInTree(root, p, nil)
+}
+
+// walkInTree walks a tree-absolute path inside canonical root the way
+// the kernel resolves it, invoking visit (when non-nil) on every
+// intermediate and final tree-absolute path before touching it on disk
+// so callers can refuse hops through forbidden subtrees before Lstat
+// or Readlink evaluates them.
+func walkInTree(root, p string, visit func(treePath string) error) (os.FileInfo, string, error) {
 	const maxLinks = 40
 	links := 0
 	// rest holds the components still to walk; cur is the tree-absolute
@@ -92,9 +101,19 @@ func statInTree(root, p string) (os.FileInfo, string, error) {
 			continue
 		case "..":
 			cur = filepath.Dir(cur)
+			if visit != nil {
+				if err := visit(cur); err != nil {
+					return nil, "", err
+				}
+			}
 			continue
 		}
 		next := filepath.Join(cur, seg)
+		if visit != nil {
+			if err := visit(next); err != nil {
+				return nil, "", err
+			}
+		}
 		fi, err := os.Lstat(filepath.Join(root, next))
 		if err != nil {
 			return nil, "", err
@@ -130,6 +149,11 @@ func statInTree(root, p string) (os.FileInfo, string, error) {
 			cur = "/"
 		}
 		rest = append(targetSegs, rest...)
+	}
+	if visit != nil {
+		if err := visit(cur); err != nil {
+			return nil, "", err
+		}
 	}
 	fi, err := os.Lstat(filepath.Join(root, cur))
 	if err == nil && mustDir && !fi.IsDir() {

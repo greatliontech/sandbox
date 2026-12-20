@@ -135,11 +135,13 @@ type world struct {
 // whose libraries are the platform's execution substrate or relative
 // to the image (checkMachO). The profile matches the kernel's own
 // spelling of a path — symlinks and firmlinks resolved, the
-// filesystem's case — so the tree and the grants are read back so
-// (kernelPath); containment and overlap the shared resolution judged
-// by identity, where every spelling of one entry meets. Without a
-// Root the world is the caller's whole: the entrypoint an
-// executable file on the host.
+// filesystem's case — so the tree (when stated) and every grant and
+// rendezvous directory are read back so (kernelPath); containment
+// and overlap the shared resolution judged by identity, where every
+// spelling of one entry meets. Without a Root the host's readable
+// view remains readable and executable (the entrypoint an executable
+// file on the host) while writes are denied outside ReadWrite grants,
+// RuntimeDir, and standard character devices.
 func resolveWorld(spec Spec, r row) (world, error) {
 	undeliverable := func(format string, a ...any) (world, error) {
 		return world{}, fmt.Errorf("%w: "+format, append([]any{ErrUndeliverable}, a...)...)
@@ -153,11 +155,16 @@ func resolveWorld(spec Spec, r row) (world, error) {
 		return world{}, err
 	}
 	w := world{cmd: t.hostCmd, workDir: t.hostWorkDir}
-	if t.root == "" {
+	if r.tier != OS {
 		return w, nil
 	}
-	if w.root, err = kernelPath(t.root); err != nil {
-		return undeliverable("root %s: %v", spec.Root, err)
+	if err := checkOSSubstrate(t); err != nil {
+		return world{}, err
+	}
+	if t.root != "" {
+		if w.root, err = kernelPath(t.root); err != nil {
+			return undeliverable("root %s: %v", spec.Root, err)
+		}
 	}
 	for i, b := range t.binds {
 		what := "grant"
@@ -173,6 +180,26 @@ func resolveWorld(spec Spec, r row) (world, error) {
 		w.binds = append(w.binds, b)
 	}
 	return w, nil
+}
+
+func darwinDevices() [5]string {
+	return [...]string{
+		"/dev/null",
+		"/dev/zero",
+		"/dev/random",
+		"/dev/urandom",
+		"/dev/dtracehelper",
+	}
+}
+
+// checkOSSubstrate verifies that no ReadOnly grant overlaps any
+// existing writable substrate character device on darwin by host-inode
+// identity (preventing a ReadOnly grant on /dev/null, a symlink to it,
+// /dev, or / from remaining writable for data through the profile's or
+// system.sb's device allowance).
+func checkOSSubstrate(t treeWorld) error {
+	devs := darwinDevices()
+	return t.checkSubstrateDevices("writable substrate device", devs[:], true, true)
 }
 
 // executableFile holds an entrypoint outside a Root to an executable
@@ -197,11 +224,16 @@ func kernelPath(path string) (string, error) {
 }
 
 // profile spells the OS row's Seatbelt profile. Without a Root: the
-// caller's whole world, the network denied unless granted — unix
-// sockets, reached by path, stay open as every row without
-// namespaces leaves them (docs/specs/sandbox.md, "Root is
-// world-restriction"); in SBPL the last rule matching an operation
-// wins, so the unix-socket allowance follows the denial. Under a
+// host's readable view is allowed while file-write* is denied
+// everywhere except file-write-data on the standard character devices
+// and file-write* on ReadWrite grants and the rendezvous directory
+// (ReadOnly grants stay read-only, no ancestor being writable to
+// rename), and the network is denied unless granted — unix sockets,
+// reached by path, stay open as every row without namespaces leaves
+// them (creating a new socket file still needing a writable directory;
+// docs/specs/sandbox.md, "Root is world-restriction"); in SBPL the
+// last rule matching an operation wins, so the specific allowances
+// follow the broad denials. Under a
 // Root: nothing by default but the platform's execution substrate
 // as Apple's own system.sb states it (dyld, the system libraries and
 // frameworks, the services every process reaches), less the one
@@ -218,7 +250,34 @@ func profile(spec Spec, w world, self string) (string, error) {
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
 	if w.root == "" {
-		b.WriteString("(allow default)\n")
+		b.WriteString("(allow default)\n(deny file-write*)\n(allow file-write-data")
+		for _, dev := range darwinDevices() {
+			devLit, err := sbplString(dev)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, " (literal %s)", devLit)
+		}
+		b.WriteString(")\n")
+		for _, g := range w.binds {
+			if g.Target == w.runtime {
+				continue
+			}
+			t, err := sbplString(g.Target)
+			if err != nil {
+				return "", err
+			}
+			if !g.ReadOnly {
+				fmt.Fprintf(&b, "(allow file-write* (subpath %s))\n", t)
+			}
+		}
+		if w.runtime != "" {
+			rt, err := sbplString(w.runtime)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, "(allow file-write* (subpath %s))\n", rt)
+		}
 		if !spec.Network {
 			b.WriteString("(deny network*)\n(allow network* (local unix-socket) (remote unix-socket))\n")
 		}

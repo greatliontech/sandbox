@@ -93,6 +93,21 @@ func main() {
 		}
 		fmt.Printf("nofile=%d/%d\n", rl.Cur, rl.Max)
 		return
+	case "statfs":
+		for _, p := range os.Args[2:] {
+			var sfs unix.Statfs_t
+			if err := unix.Statfs(p, &sfs); err != nil {
+				fmt.Printf("%s=err:%v\n", p, errno(err))
+				continue
+			}
+			fmt.Printf("%s=rdonly:%v,nodev:%v\n", p, sfs.Flags&unix.ST_RDONLY != 0, sfs.Flags&unix.ST_NODEV != 0)
+		}
+		return
+	case "write":
+		for _, p := range os.Args[2:] {
+			fmt.Printf("%s=%v\n", p, errno(os.WriteFile(p, []byte("ok"), 0o644)))
+		}
+		return
 	}
 	ro, rw, run, tree, abstract := arg(1), arg(2), arg(3), arg(4), arg(5)
 

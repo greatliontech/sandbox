@@ -36,17 +36,23 @@ const (
 	// OS enforces an OS-policy security boundary (Landlock + seccomp on
 	// Linux, Seatbelt on macOS, AppContainer on Windows). None of these
 	// rows provide a UTS namespace, so a stated Hostname is refused
-	// with ErrUndeliverable. Under a Root, the tree is bounded at its
-	// host path rather than pivoted to "/" (requiring static
-	// entrypoints on Linux and Mach-O executables whose libraries are
-	// substrate or image-relative on macOS). Read-only grants require a
-	// Root on Linux and macOS. Kill ties match Minimal on Linux and
-	// macOS, while on Windows the AppContainer prevents the payload
-	// from escaping its KILL_ON_JOB_CLOSE Job Object.
+	// with ErrUndeliverable. Filesystem writes outside explicit
+	// ReadWrite PathGrants, RuntimeDir, and standard pseudo-device I/O
+	// (plus the AppContainer's ephemeral per-run package directory on
+	// Windows) are always denied, whether Root is set or empty, and
+	// ReadOnly PathGrants are accepted and enforced in both modes.
+	// Under a Root, the tree is bounded at its host path rather than
+	// pivoted to "/" (requiring static entrypoints on Linux and Mach-O
+	// executables whose libraries are substrate or image-relative on
+	// macOS). Kill ties match Minimal on Linux and macOS, while on
+	// Windows the AppContainer prevents the payload from escaping its
+	// KILL_ON_JOB_CLOSE Job Object.
 	OS
 	// Strong enforces a kernel namespace boundary (Linux user, mount,
-	// PID, IPC, UTS, and optional network namespaces with pivot_root,
-	// capability drop, seccomp, and no_new_privs).
+	// PID, IPC, UTS, and optional network namespaces with a pivoted
+	// read-only Root or read-only private host mount tree, isolated
+	// read-only /proc and minimal /dev substrate, capability drop,
+	// seccomp, and no_new_privs).
 	Strong
 )
 
@@ -213,15 +219,24 @@ type Spec struct {
 	// WorkDir is the working directory for the process (inside the sandbox).
 	WorkDir string
 
-	// Root, if set, bounds the process's world to exactly this tree,
-	// the PathGrants, and RuntimeDir — presented at "/" on rows with
-	// mount namespaces, read-only except where a grant says otherwise
+	// Root, if set, bounds what the process may read to exactly this
+	// tree, the PathGrants, RuntimeDir, and the platform's execution
+	// substrate — presented at "/" on rows with mount namespaces,
+	// read-only except where a grant says otherwise
 	// (docs/specs/sandbox.md, "Root is world-restriction"). Exec,
 	// WorkDir, grant paths, and RuntimeDir are then tree-absolute, and
 	// the entrypoint comes from the tree. The tree itself is never
-	// written: nothing is created in it, not even transiently. A row
-	// with no filesystem restriction at all (Minimal) cannot bound the
-	// world and refuses a stated Root (ErrUndeliverable).
+	// written: nothing is created in it, not even transiently. Without
+	// a Root, the Unix Strong and OS rows keep the host's readable view
+	// readable and executable (read-only throughout, all mounts
+	// included) with writes strictly bounded to ReadWrite PathGrants,
+	// RuntimeDir, and standard pseudo-device I/O, while the Windows OS
+	// row (AppContainer) exposes system/package files, the entrypoint's
+	// directory, and stated PathGrants with writes confined to
+	// ReadWrite PathGrants, RuntimeDir, and the container's ephemeral
+	// package directory. A row with no filesystem restriction at all
+	// (Minimal) cannot bound the world and refuses a stated Root
+	// (ErrUndeliverable).
 	Root string
 
 	// Network grants the process the host's network. When false (default)

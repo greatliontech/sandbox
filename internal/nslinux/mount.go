@@ -26,19 +26,20 @@ func PrivatizeMounts() error {
 }
 
 // LinuxDevices returns the five standard pseudo-devices exposed as
-// Linux's minimal execution substrate under a Root.
+// Linux's minimal execution substrate on the Strong and OS rows.
 func LinuxDevices() [5]string {
 	return [...]string{"null", "zero", "full", "random", "urandom"}
 }
 
 // StageRoot overmounts root with a private in-memory tmpfs carrying
-// read-only binds of root's original top-level entries (recreating
-// symlinks verbatim and skipping any pre-existing proc/dev entries),
-// plus fresh /proc and /dev mountpoint directories, without writing a
-// single byte to root on disk. Kernel preconditions: CAP_SYS_ADMIN in
-// the owning user namespace, private mount propagation, and root is a
-// canonical directory whose /proc and /dev (if present) are real
-// directories.
+// binds of root's original top-level entries (recreating symlinks
+// verbatim and skipping any pre-existing proc/dev entries), plus fresh
+// /proc and /dev mountpoint directories, for subsequent read-only
+// namespace remount via RemountHostReadOnly after PivotRoot, without
+// writing a single byte to root on disk. Kernel preconditions:
+// CAP_SYS_ADMIN in the owning user namespace, private mount
+// propagation, and root is a canonical directory whose /proc and /dev
+// (if present) are real directories.
 func StageRoot(root string) error {
 	srcFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -84,9 +85,6 @@ func StageRoot(root string) error {
 			if err := BindMount(src, dst); err != nil {
 				return fmt.Errorf("stage root: %w", err)
 			}
-			if err := RemountReadOnlyBoundTree(dst, "/proc/self/mountinfo"); err != nil {
-				return fmt.Errorf("stage root: %w", err)
-			}
 		default:
 			f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o444)
 			if err != nil {
@@ -97,9 +95,6 @@ func StageRoot(root string) error {
 			}
 			if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
 				return fmt.Errorf("stage root: bind %s: %w", name, err)
-			}
-			if err := remountReadOnly(dst); err != nil {
-				return fmt.Errorf("stage root: %w", err)
 			}
 		}
 	}
@@ -115,16 +110,38 @@ func StageRoot(root string) error {
 // MountSubstrate mounts the Linux execution substrate inside root:
 // a read-only tmpfs at <root>/dev carrying bind-mounts of LinuxDevices
 // (/dev/{null,zero,full,random,urandom}) and a read-only PID-namespace
-// procfs at <root>/proc. Writes nothing to root on disk. Kernel
-// preconditions: CAP_SYS_ADMIN in the owning user namespace, fresh PID
-// namespace, private mount propagation, and existing /proc and /dev
-// directories in root.
+// procfs at <root>/proc. Device descriptors are opened before /dev is
+// overmounted and bound via /proc/self/fd while host /proc is still
+// visible, so root == "/" and root != "/" execute the same code path.
+// Writes nothing to root on disk. Kernel preconditions: CAP_SYS_ADMIN
+// in the owning user namespace, fresh PID namespace, private mount
+// propagation, and existing /proc and /dev directories in root.
 func MountSubstrate(root string) error {
+	devs := LinuxDevices()
+	var fds [len(devs)]int
+	for i := range fds {
+		fds[i] = -1
+	}
+	defer func() {
+		for _, fd := range fds {
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+		}
+	}()
+	for i, name := range devs {
+		fd, err := unix.Open("/dev/"+name, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("substrate: open /dev/%s: %w", name, err)
+		}
+		fds[i] = fd
+	}
+
 	devDir := filepath.Join(root, "dev")
 	if err := unix.Mount("tmpfs", devDir, "tmpfs", unix.MS_NOSUID|unix.MS_NOEXEC, "size=64k,mode=0755"); err != nil {
 		return fmt.Errorf("substrate: mount /dev tmpfs: %w", err)
 	}
-	for _, name := range LinuxDevices() {
+	for i, name := range devs {
 		dst := filepath.Join(devDir, name)
 		f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o444)
 		if err != nil {
@@ -133,9 +150,12 @@ func MountSubstrate(root string) error {
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("substrate: close /dev/%s: %w", name, err)
 		}
-		if err := unix.Mount("/dev/"+name, dst, "", unix.MS_BIND, ""); err != nil {
+		src := fmt.Sprintf("/proc/self/fd/%d", fds[i])
+		if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
 			return fmt.Errorf("substrate: bind /dev/%s: %w", name, err)
 		}
+		_ = unix.Close(fds[i])
+		fds[i] = -1
 		locked, err := lockedMountFlags(dst)
 		if err != nil {
 			return fmt.Errorf("substrate: flags /dev/%s: %w", name, err)
@@ -153,6 +173,34 @@ func MountSubstrate(root string) error {
 		return fmt.Errorf("substrate: mount /proc: %w", err)
 	}
 	return nil
+}
+
+// OpenDetachedWrite opens path for writing through a temporary file
+// self-bind that is detached immediately before returning. Holding the
+// writable descriptor on the detached mount leaves zero active writers
+// on path's parent mount in this namespace, so a subsequent per-mount
+// MS_RDONLY remount (such as /sys/fs/cgroup during RemountHostReadOnly)
+// does not fail with EBUSY while the caller still writes to the file
+// before exec. Kernel preconditions: private mount propagation and
+// CAP_SYS_ADMIN in the owning user namespace.
+func OpenDetachedWrite(path string) (*os.File, error) {
+	if err := unix.Mount(path, path, "", unix.MS_BIND, ""); err != nil {
+		return nil, err
+	}
+	f, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+	if uerr := unix.Unmount(path, unix.MNT_DETACH); uerr != nil {
+		if f != nil {
+			_ = f.Close()
+		}
+		if openErr != nil {
+			return nil, openErr
+		}
+		return nil, uerr
+	}
+	if openErr != nil {
+		return nil, openErr
+	}
+	return f, nil
 }
 
 // BindMount recursively bind-mounts source onto target. Kernel
@@ -214,48 +262,27 @@ func PivotRoot(newRoot string) error {
 	return nil
 }
 
-// RemountRootReadOnly remounts the namespace's root mount read-only,
-// repeating the root mount's locked flags (see lockedMountFlags).
-// This mount only: a remount changes per-mount flags and never
-// recurses, so submounts (path grants, the rendezvous directory)
-// keep their own access. Kernel preconditions: CAP_SYS_ADMIN in the
-// owning user namespace; typically called after PivotRoot so "/" is
-// the sandbox tree.
-func RemountRootReadOnly() error {
-	return remountReadOnly("/")
-}
-
-// RemountReadOnlyTree makes the mount at path and every mount beneath
-// it read-only: a recursive self-bind first (so path is its own mount,
-// submounts carried), then a read-only remount of each mount in that
-// bind's subtree — the mount just created and its descendants by
-// parent id, listed from mountinfo, which is why the verb runs where
-// /proc is still visible — repeating every mount's own locked flags.
-// A read-only grant means the whole subtree, not the top mount with
-// writable submounts beneath it. path must be canonical (no symlink
-// at any component): mountinfo records canonical mount points, and a
-// listing that does not show the bind at path is refused rather than
-// remounting nothing. Kernel preconditions: CAP_SYS_ADMIN in the
-// owning user namespace; path must exist.
-func RemountReadOnlyTree(path, mountinfo string) error {
-	if err := unix.Mount(path, path, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
-		return fmt.Errorf("read-only %s: self-bind: %w", path, err)
-	}
-	return RemountReadOnlyBoundTree(path, mountinfo)
-}
-
-// RemountReadOnlyBoundTree makes an already bind-mounted subtree at
-// canonical path read-only without adding a redundant self-bind.
-func RemountReadOnlyBoundTree(path, mountinfo string) error {
+// RemountHostReadOnly walks the private mount namespace shallowest-first
+// from "/" and remounts every reachable mount read-only and nodev
+// (repeating each mount's locked flags), verifying that every canonical
+// path in writableTargets and readOnlyTargets is an active mount point
+// listed at that path and skipping the active mount and descendants of
+// each path in writableTargets, /proc and /dev (which MountSubstrate
+// owns), covered mounts, untriggered autofs stubs, and mounts
+// unreachable behind a directory owned by another user. Kernel
+// preconditions: private mount propagation, CAP_SYS_ADMIN in the owning
+// user namespace, and each path in writableTargets and readOnlyTargets
+// already bound as its own mount point in the current root view.
+func RemountHostReadOnly(writableTargets, readOnlyTargets []string, mountinfo string) error {
 	info, err := os.ReadFile(mountinfo)
 	if err != nil {
-		return fmt.Errorf("read-only %s: %w", path, err)
+		return fmt.Errorf("read-only host: %w", err)
 	}
-	mounts, err := readOnlySubtree(info, path, MountID)
+	targets, err := hostReadOnlyMounts(info, writableTargets, readOnlyTargets, MountID, statUID, os.Geteuid())
 	if err != nil {
 		return err
 	}
-	for _, mp := range mounts {
+	for _, mp := range targets {
 		if err := remountReadOnly(mp); err != nil {
 			return err
 		}
@@ -263,30 +290,157 @@ func RemountReadOnlyBoundTree(path, mountinfo string) error {
 	return nil
 }
 
-// remountReadOnly remounts one existing mount read-only, repeating
-// its locked flags.
+func statUID(path string) (uint32, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return 0, err
+	}
+	return st.Uid, nil
+}
+
+func hostReadOnlyMounts(
+	mountinfo []byte,
+	writableTargets, readOnlyTargets []string,
+	mountID func(string) (int, error),
+	statUID func(string) (uint32, error),
+	euid int,
+) ([]string, error) {
+	m := NewMounts(ParseMountinfo(mountinfo), mountID)
+	keepWritable := make(map[int]bool)
+	for _, wt := range writableTargets {
+		clean := filepath.Clean(wt)
+		top, err := m.At(clean)
+		if err != nil {
+			return nil, fmt.Errorf("read-only host: writable bind %s: %w", clean, err)
+		}
+		if top.Point != clean {
+			return nil, fmt.Errorf("read-only host: writable bind %s is not listed at that path (active mount %s)", clean, top.Point)
+		}
+		m.walkSubtree(*top, func(r Mount) bool {
+			if keepWritable[r.ID] {
+				return false
+			}
+			keepWritable[r.ID] = true
+			return true
+		})
+	}
+	checkedRO := make([]string, 0, len(readOnlyTargets))
+	for _, rt := range readOnlyTargets {
+		clean := filepath.Clean(rt)
+		top, err := m.At(clean)
+		if err != nil {
+			return nil, fmt.Errorf("read-only %s: %w", clean, err)
+		}
+		if top.Point != clean {
+			return nil, fmt.Errorf("read-only %s: the bind is not listed at that path (active mount %s)", clean, top.Point)
+		}
+		if keepWritable[top.ID] {
+			return nil, fmt.Errorf("read-only %s: overlaps writable bind", clean)
+		}
+		checkedRO = append(checkedRO, clean)
+	}
+	rootMount, err := m.At("/")
+	if err != nil {
+		return nil, fmt.Errorf("read-only host: root mount: %w", err)
+	}
+	var (
+		out       []string
+		remounted = make(map[string]bool)
+		walkErr   error
+	)
+	m.walkSubtree(*rootMount, func(r Mount) bool {
+		if walkErr != nil || keepWritable[r.ID] {
+			return false
+		}
+		if isSubstratePath(r.Point) {
+			return true
+		}
+		at, err := m.At(r.Point)
+		if err != nil {
+			if !skipUnreachableMount(r.Point, err, statUID, euid) {
+				walkErr = fmt.Errorf("read-only host: %s: %w", r.Point, err)
+				return false
+			}
+			return true
+		}
+		if at.ID == r.ID && r.Type != "autofs" {
+			out = append(out, r.Point)
+			remounted[r.Point] = true
+		}
+		return true
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	for _, ro := range checkedRO {
+		if !remounted[ro] {
+			return nil, fmt.Errorf("read-only %s: active mount not remounted under /", ro)
+		}
+	}
+	return out, nil
+}
+
+func isSubstratePath(p string) bool {
+	return p == "/proc" || beneathPath(p, "/proc") || p == "/dev" || beneathPath(p, "/dev")
+}
+
+func skipUnreachableMount(point string, err error, statUID func(string) (uint32, error), euid int) bool {
+	if isVanishedErr(err) {
+		return true
+	}
+	if !isPermissionErr(err) {
+		return false
+	}
+	dirUID, uidErr := statUID("/")
+	if uidErr != nil {
+		return false
+	}
+	dir := "/"
+	for _, seg := range strings.Split(strings.TrimPrefix(point, "/"), "/") {
+		if seg == "" {
+			continue
+		}
+		next := filepath.Join(dir, seg)
+		nextUID, nerr := statUID(next)
+		if nerr != nil {
+			if isVanishedErr(nerr) {
+				return true
+			}
+			if !isPermissionErr(nerr) {
+				return false
+			}
+			break
+		}
+		dir = next
+		dirUID = nextUID
+	}
+	return int(dirUID) != euid
+}
+
+func isVanishedErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, unix.ENOENT) ||
+		errors.Is(err, unix.ENOTDIR) ||
+		errors.Is(err, unix.ELOOP) ||
+		errors.Is(err, unix.ENAMETOOLONG)
+}
+
+func isPermissionErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM)
+}
+
+// remountReadOnly remounts one existing mount read-only and nodev,
+// repeating its locked flags.
 func remountReadOnly(mountpoint string) error {
 	locked, err := lockedMountFlags(mountpoint)
 	if err != nil {
 		return fmt.Errorf("read-only %s: %w", mountpoint, err)
 	}
-	flags := unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | locked
+	flags := unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NODEV | locked
 	if err := unix.Mount("", mountpoint, "", uintptr(flags), ""); err != nil {
 		return fmt.Errorf("read-only %s: remount: %w", mountpoint, err)
 	}
 	return nil
-}
-
-// readOnlySubtree is the set of mounts a read-only remount of path
-// must cover, refusing — never silently covering nothing — when the
-// listing shows no mount at path: the self-bind guarantees one at
-// the canonical path, so its absence means path was not canonical.
-func readOnlySubtree(mountinfo []byte, path string, mountID func(string) (int, error)) ([]string, error) {
-	mounts := mountSubtree(mountinfo, path, mountID)
-	if len(mounts) == 0 {
-		return nil, fmt.Errorf("read-only %s: the bind is not listed at that path (a symlink on the way?)", path)
-	}
-	return mounts, nil
 }
 
 // Mount is one record of a mountinfo listing: the mount's id and its
@@ -304,6 +458,10 @@ type Mount struct {
 	Type       string
 }
 
+func isMountinfoSpace(r rune) bool {
+	return r == ' ' || r == '\t'
+}
+
 // ParseMountinfo reads a mountinfo listing's records in their listed
 // order — attach order: the namespace list's tail before kernel 6.8,
 // the rbtree of unique, monotonic mount ids since — so the last
@@ -312,7 +470,7 @@ type Mount struct {
 func ParseMountinfo(mountinfo []byte) []Mount {
 	var recs []Mount
 	for _, line := range strings.Split(string(mountinfo), "\n") {
-		f := strings.Fields(line)
+		f := strings.FieldsFunc(line, isMountinfoSpace)
 		if len(f) < 5 {
 			continue
 		}
@@ -324,7 +482,7 @@ func ParseMountinfo(mountinfo []byte) []Mount {
 		r := Mount{ID: id, Parent: parent, Dev: f[2], Root: unescapeMountinfo(f[3]), Point: unescapeMountinfo(f[4])}
 		for i := 6; i+1 < len(f); i++ {
 			if f[i] == "-" {
-				r.Type = f[i+1]
+				r.Type = unescapeMountinfo(f[i+1])
 				break
 			}
 		}
@@ -468,34 +626,29 @@ func (m *Mounts) descends(r Mount, ancestor int) bool {
 	return r.ID == ancestor
 }
 
-// subtree lists the mount at path, where the mount path reaches is
-// mounted exactly there, and every mount beneath it by parent id,
-// shallowest first.
-func (m *Mounts) subtree(path string) []string {
-	top, err := m.At(path)
-	if err != nil || top.Point != path {
-		return nil
-	}
-	children := map[int][]Mount{}
+// walkSubtree traverses top and its descendants by parent id in
+// shallowest-first order, calling visit for each mount; returning false
+// from visit prunes that mount's descendants.
+func (m *Mounts) walkSubtree(top Mount, visit func(Mount) bool) {
+	children := make(map[int][]Mount, len(m.recs))
 	for _, r := range m.recs {
 		children[r.Parent] = append(children[r.Parent], r)
 	}
-	var out []string
 	seen := map[int]bool{top.ID: true}
-	queue := []Mount{*top}
+	queue := []Mount{top}
 	for len(queue) > 0 {
 		r := queue[0]
 		queue = queue[1:]
-		out = append(out, r.Point)
+		if !visit(r) {
+			continue
+		}
 		for _, c := range children[r.ID] {
-			if seen[c.ID] {
-				continue
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				queue = append(queue, c)
 			}
-			seen[c.ID] = true
-			queue = append(queue, c)
 		}
 	}
-	return out
 }
 
 // beneathPath reports whether the canonical path p lies strictly
@@ -540,16 +693,6 @@ func MountID(path string) (int, error) {
 	return 0, fmt.Errorf("%s: no mount id in its fdinfo", path)
 }
 
-// mountSubtree lists, from a mountinfo listing, the mount at path —
-// the one path reaches, which a self-bind has just made the newest
-// there — and every mount beneath it by parent id, shallowest
-// first. Mounts the top one covers are not its descendants and are
-// left out: no path reaches them. Empty when no mount is recorded
-// at path; mountID tells the mount a path reaches.
-func mountSubtree(mountinfo []byte, path string, mountID func(string) (int, error)) []string {
-	return NewMounts(ParseMountinfo(mountinfo), mountID).subtree(filepath.Clean(path))
-}
-
 // unescapeMountinfo decodes mountinfo's octal escapes (\040 for a
 // space, \011 for a tab, \012 for a newline, \134 for a backslash).
 func unescapeMountinfo(s string) string {
@@ -586,6 +729,12 @@ func lockedMountFlags(path string) (uintptr, error) {
 	return lockedFlags(int64(sfs.Flags)), nil
 }
 
+// stNosymfollow is Linux's ST_NOSYMFOLLOW statfs flag (0x2000),
+// omitted from golang.org/x/sys/unix; a mount carrying MNT_NOSYMFOLLOW
+// locks that attribute across user-namespace remounts just like
+// nosuid, nodev, and noexec.
+const stNosymfollow = 0x2000
+
 // lockedFlags maps the statfs flag word to the mount flags a remount
 // must repeat. Split from lockedMountFlags so the mapping is testable
 // without a mount namespace.
@@ -608,6 +757,9 @@ func lockedFlags(statfsFlags int64) uintptr {
 	}
 	if statfsFlags&unix.ST_RELATIME != 0 {
 		flags |= unix.MS_RELATIME
+	}
+	if statfsFlags&stNosymfollow != 0 {
+		flags |= unix.MS_NOSYMFOLLOW
 	}
 	return flags
 }

@@ -26,8 +26,8 @@ the host will select.
 
 | Tier | Meaning |
 |---|---|
-| `Strong` | Kernel-enforced namespace boundary (Linux user, mount, PID, IPC, UTS, and optional net namespaces, pivoted read-only root, capability drop, arch-guarded seccomp, `no_new_privs`, cgroup v2 or rlimits) |
-| `OS` | OS-policy security boundary (Linux Landlock, macOS Seatbelt `sandbox-exec`, Windows AppContainer + Job Object) |
+| `Strong` | Kernel-enforced namespace boundary (Linux user, mount, PID, IPC, UTS, and optional net namespaces, pivoted read-only root or read-only private host mount tree with isolated `/proc` and minimal `/dev`, capability drop, arch-guarded seccomp, `no_new_privs`, cgroup v2 or rlimits) |
+| `OS` | OS-policy security boundary with writes confined to `ReadWrite` grants and `RuntimeDir` with or without `Root` (Linux Landlock, macOS Seatbelt `sandbox-exec`, Windows AppContainer + Job Object) |
 | `Minimal` | Resource bounds with reported accounting (`cgroups`, `rlimits`, Windows Job Object, or macOS watchdog) and **no security boundary** (requires at least one limit and `Network: true`) |
 | `None` | Floor value for `Spec.MinTier` only (accepts any row, never reported by any backend) |
 
@@ -84,8 +84,8 @@ func main() {
 
 | `GOOS` | Mechanism | Target Tier | Fallback |
 |---|---|---|---|
-| `linux` | Create-only namespaces (`SysProcAttr` clone) + UID/GID map + `pivot_root` read-only root with path grants + capability drop + arch-guarded seccomp + `no_new_privs` + cgroup v2 or rlimit bounds | `Strong` | `OS` (Landlock allowlist + socket deny, static entrypoints under `Root`) or `Minimal` (bounds only) |
-| `darwin` | `sandbox-exec` SBPL profile (deny-default over `system.sb` under `Root`, Mach-O substrate/image-relative check) + rlimits + `WatchdogInterval` process-group watchdog | `OS` | `Minimal` (rlimits + watchdog only) |
+| `linux` | Create-only namespaces (`SysProcAttr` clone) + UID/GID map + `pivot_root` read-only root (or read-only private host mount tree when `Root` is empty) + isolated `/proc` and minimal `/dev` + path grants + capability drop + arch-guarded seccomp + `no_new_privs` + cgroup v2 or rlimit bounds | `Strong` | `OS` (Landlock read/exec world + `ReadWrite` grant allowlist + socket deny, static entrypoints under `Root`) or `Minimal` (bounds only) |
+| `darwin` | `sandbox-exec` SBPL profile (deny-default over `system.sb` under `Root` with Mach-O substrate/image-relative check; read-only host `(deny file-write*)` with `ReadWrite` grant allowlist when `Root` is empty) + rlimits + `WatchdogInterval` process-group watchdog | `OS` | `Minimal` (rlimits + watchdog only) |
 | `windows` | Per-run AppContainer profile + ACL grants + Job Object (`KILL_ON_JOB_CLOSE`, memory and active-process caps, CPU watchdog) | `OS` | `Minimal` (Job Object only) |
 | other | — | — | `ErrUnsupported` |
 

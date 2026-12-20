@@ -451,6 +451,36 @@ func setupReadOnlyFileGrant(grantPath string) func(t *testing.T, tree string) Sp
 	}
 }
 
+func setupProcSelfCwdHopGrant(t *testing.T, tree string) Spec {
+	t.Helper()
+	safeDir := t.TempDir()
+	hop := filepath.Join(t.TempDir(), "hop-proc-cwd")
+	if err := os.Symlink("/proc/self/cwd", hop); err != nil {
+		t.Fatal(err)
+	}
+	chdirForTest(t, safeDir)
+	if err := os.MkdirAll(filepath.Join(tree, hop), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: hop, Access: ReadWrite}}}
+}
+
+func setupRootProcSelfExeTree(t *testing.T, tree string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(tree, "proc", "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/world", filepath.Join(tree, "proc", "self", "exe")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(tree, "run")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/proc/self/exe", filepath.Join(tree, "run")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Substrate conflicts are refused before cloning as ErrUndeliverable:
 // a Root whose /proc or /dev is a file or symlink, an Exec or WorkDir
 // overlapping /proc or /dev, or a grant/RuntimeDir landing on or
@@ -549,6 +579,59 @@ func TestRootSubstrateRefusals(t *testing.T) {
 				return Spec{Exec: "/world", Root: tree, RuntimeDir: "/dev/shm"}
 			},
 		},
+		{
+			name:  "grant-symlink-hop-through-proc-self-cwd",
+			want:  "overlaps Linux execution substrate /proc",
+			setup: setupProcSelfCwdHopGrant,
+		},
+		{
+			name: "exec-proc-self-exe-symlink",
+			want: "overlaps Linux execution substrate /proc",
+			setup: func(t *testing.T, tree string) Spec {
+				setupRootProcSelfExeTree(t, tree)
+				return Spec{Root: tree, Exec: "/proc/self/exe"}
+			},
+		},
+		{
+			name: "exec-hop-through-proc-self-exe",
+			want: "overlaps Linux execution substrate /proc",
+			setup: func(t *testing.T, tree string) Spec {
+				setupRootProcSelfExeTree(t, tree)
+				return Spec{Root: tree, Exec: "/run"}
+			},
+		},
+		{
+			name: "workdir-hop-through-proc-self",
+			want: "lies beneath Linux execution substrate /proc",
+			setup: func(t *testing.T, tree string) Spec {
+				if err := os.MkdirAll(filepath.Join(tree, "proc"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/etc", filepath.Join(tree, "proc", "self")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/proc/self", filepath.Join(tree, "wd")); err != nil {
+					t.Fatal(err)
+				}
+				return Spec{Root: tree, Exec: "/world", WorkDir: "/wd"}
+			},
+		},
+		{
+			name: "workdir-hop-through-dev-sub",
+			want: "lies beneath Linux execution substrate /dev",
+			setup: func(t *testing.T, tree string) Spec {
+				if err := os.MkdirAll(filepath.Join(tree, "dev"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/etc", filepath.Join(tree, "dev", "sub")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/dev/sub", filepath.Join(tree, "wd_dev")); err != nil {
+					t.Fatal(err)
+				}
+				return Spec{Root: tree, Exec: "/world", WorkDir: "/wd_dev"}
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := worldFixture(t)
@@ -562,6 +645,9 @@ func TestRootSubstrateRefusals(t *testing.T) {
 				_ = sb.Destroy()
 				t.Fatalf("Start succeeded, want ErrUndeliverable (%s)", tc.want)
 			}
+			if sb.(*linuxSandbox).cmd != nil {
+				t.Fatalf("Start cloned a child process before refusing %s", tc.name)
+			}
 			if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Start err = %v, want ErrUndeliverable containing %q", err, tc.want)
 			}
@@ -569,11 +655,104 @@ func TestRootSubstrateRefusals(t *testing.T) {
 	}
 }
 
+// TestRootPathSubstrateRefusals verifies on both the Strong and OS rows
+// that a Root targeting "/", targeting or beneath /dev (or /proc), or
+// hopping through /proc on the way to a valid tree is refused with
+// ErrUndeliverable before cloning any child process.
+func TestRootPathSubstrateRefusals(t *testing.T) {
+	requireTree(t)
+	worldBin := filepath.Join(worldTree, "world")
+	worldBytes, err := os.ReadFile(worldBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var devSubDir, devRelExec string
+	if fi, serr := os.Stat("/dev/shm"); serr == nil && fi.IsDir() {
+		if d, merr := os.MkdirTemp("/dev/shm", "sandbox-devroot-*"); merr == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(d) })
+			if werr := os.WriteFile(filepath.Join(d, "world"), worldBytes, 0o755); werr == nil {
+				devSubDir = d
+				devRelExec = "/shm/" + filepath.Base(d) + "/world"
+			}
+		}
+	}
+
+	rows := []struct {
+		name  string
+		setup func(t *testing.T)
+	}{
+		{
+			name: "strong",
+			setup: func(t *testing.T) {
+				t.Helper()
+				requireUserns(t)
+				withHost(t, hostFacts{})
+			},
+		},
+		{
+			name: "os",
+			setup: func(t *testing.T) {
+				t.Helper()
+				osHost(t)
+			},
+		},
+	}
+
+	assertRefused := func(t *testing.T, spec Spec, want string) {
+		t.Helper()
+		sb, err := New(spec)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = sb.Start(context.Background())
+		if err == nil {
+			_ = sb.Destroy()
+			t.Fatalf("Start succeeded, want ErrUndeliverable (%s)", want)
+		}
+		if sb.(*linuxSandbox).cmd != nil {
+			t.Fatalf("Start cloned a child process before refusing %+v", spec)
+		}
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Start = %v, want ErrUndeliverable containing %q", err, want)
+		}
+	}
+
+	for _, rc := range rows {
+		t.Run(rc.name, func(t *testing.T) {
+			rc.setup(t)
+
+			t.Run("root-slash", func(t *testing.T) {
+				assertRefused(t, Spec{Root: "/", Exec: worldBin}, "root / overlaps Linux execution substrate /proc and /dev")
+			})
+
+			t.Run("root-dev", func(t *testing.T) {
+				if devRelExec == "" {
+					t.Skip("/dev/shm not writable for static ELF fixture")
+				}
+				assertRefused(t, Spec{Root: "/dev", Exec: devRelExec}, "root /dev overlaps Linux execution substrate /dev")
+				assertRefused(t, Spec{Root: devSubDir, Exec: "/world"}, "overlaps Linux execution substrate /dev")
+			})
+
+			t.Run("root-hop-through-proc-self-cwd", func(t *testing.T) {
+				tree := worldFixture(t)
+				hop := filepath.Join(t.TempDir(), "hop-root-proc-cwd")
+				if err := os.Symlink("/proc/self/cwd", hop); err != nil {
+					t.Fatal(err)
+				}
+				chdirForTest(t, tree)
+				assertRefused(t, Spec{Root: hop, Exec: "/world"}, "overlaps Linux execution substrate /proc")
+			})
+		})
+	}
+}
+
 // On the OS row under a Root, any grant or rendezvous directory whose
-// tree target hits /proc or /dev — or whose host entry overlaps any of
-// the five Landlock substrate devices (including via a symlink or
-// parent directory such as /dev) — is refused as ErrUndeliverable so
-// Landlock's union semantics can never widen a ReadOnly grant.
+// tree target hits /proc or /dev, hops through /proc or /dev, or whose
+// host entry overlaps any of the five Landlock substrate devices
+// (including via a symlink or parent directory such as /dev) is refused
+// as ErrUndeliverable so Landlock's union semantics can never widen a
+// ReadOnly grant and child Chdir cannot retarget a /proc-relative grant.
 func TestOSRowSubstrateRefusals(t *testing.T) {
 	osHost(t)
 	linkDir := t.TempDir()
@@ -603,13 +782,18 @@ func TestOSRowSubstrateRefusals(t *testing.T) {
 		},
 		{
 			name:  "ro-grant-symlink-to-dev-null",
-			want:  "overlaps Linux execution substrate /dev/null",
+			want:  "overlaps Linux execution substrate /dev",
 			setup: setupReadOnlyFileGrant(linkToNull),
 		},
 		{
 			name:  "ro-grant-proc-version",
 			want:  "overlaps Linux execution substrate /proc",
 			setup: setupReadOnlyFileGrant("/proc/version"),
+		},
+		{
+			name:  "rw-grant-hop-through-proc-self-cwd",
+			want:  "overlaps Linux execution substrate /proc",
+			setup: setupProcSelfCwdHopGrant,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -738,21 +922,48 @@ func TestStartReportsCompositionFailure(t *testing.T) {
 	}
 }
 
-// Without a Root the world is the host's, in a private mount
-// namespace, with the host environment inherited; a read-only grant
-// is still delivered throughout its subtree — its submounts included
-// — while the host keeps writing.
+// Without a Root on the Strong row, the private host mount tree is
+// remounted read-only throughout (all mounts included) with the
+// sandbox's isolated read-only PID-namespace /proc and minimal
+// read-only /dev mounted over "/", the host environment inherited,
+// ReadOnly grants readable and write-denied, and ReadWrite grants and
+// RuntimeDir writable while the host keeps writing to its own view.
 func TestGrantsWithoutRoot(t *testing.T) {
 	if _, err := os.Stat("/bin/sh"); err != nil {
 		t.Skip("no /bin/sh available")
 	}
+	ungranted := t.TempDir()
+	wd := t.TempDir()
 	ro := t.TempDir()
 	rw := t.TempDir()
+	rt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ungranted, "host.txt"), []byte("readable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ro, "marker.txt"), []byte("ro-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(
+		"cat %s/host.txt >/dev/null && echo host=readable; "+
+			"(touch %s/x 2>/dev/null && echo ungranted=writable || echo ungranted=readonly); "+
+			"(touch /tmp/sandbox-ungranted-$$ 2>/dev/null && echo tmp=writable || echo tmp=readonly); "+
+			"(touch ./wd-probe 2>/dev/null && echo wd=writable || echo wd=readonly); "+
+			"cat %s/marker.txt >/dev/null && (touch %s/x 2>/dev/null && echo ro=writable || echo ro=readonly); "+
+			"touch %s/x && echo rw=writable; "+
+			"touch %s/s && echo rt=writable; "+
+			"head -c 4 /dev/urandom >/dev/null && echo devio=ok; "+
+			"grep -q '^Pid:' /proc/self/status && echo proc=ok; "+
+			"([ ! -e /dev/shm ] && echo devshm=hidden || echo devshm=visible); "+
+			"([ -n \"$HOME\" ] && echo env=inherited)",
+		ungranted, ungranted, ro, ro, rw, rt,
+	)
 	var out bytes.Buffer
 	sb, err := New(Spec{
 		Exec:       "/bin/sh",
-		Args:       []string{"-c", fmt.Sprintf("touch %s/x 2>/dev/null && echo ro=writable || echo ro=readonly; touch %s/x && echo rw=writable; [ -n \"$HOME\" ] && echo env=inherited", ro, rw)},
+		Args:       []string{"-c", script},
+		WorkDir:    wd,
 		PathGrants: []PathGrant{{Path: ro, Access: ReadOnly}, {Path: rw, Access: ReadWrite}},
+		RuntimeDir: rt,
 		Stdout:     &out,
 		Stderr:     &out,
 	})
@@ -764,39 +975,773 @@ func TestGrantsWithoutRoot(t *testing.T) {
 		t.Fatalf("Wait: %v %+v %s", err, es, out.String())
 	}
 	got := out.String()
-	if !strings.Contains(got, "ro=readonly") || !strings.Contains(got, "rw=writable") || !strings.Contains(got, "env=inherited") {
-		t.Fatalf("grants without root: %q", got)
+	for _, want := range []string{
+		"host=readable",
+		"ungranted=readonly",
+		"tmp=readonly",
+		"wd=readonly",
+		"ro=readonly",
+		"rw=writable",
+		"rt=writable",
+		"devio=ok",
+		"proc=ok",
+		"devshm=hidden",
+		"env=inherited",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("grants without root missing %q in %q", want, got)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(ro, "host"), nil, 0o644); err != nil {
 		t.Fatalf("the host lost write access to its own directory: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(ungranted, "host-after"), nil, 0o644); err != nil {
+		t.Fatalf("the host lost write access to ungranted directory: %v", err)
+	}
+}
 
-	// A subtree with a submount: /dev carries /dev/shm on most hosts.
-	info, err := os.ReadFile("/proc/self/mountinfo")
+// TestReadOnlyHostWithoutRootAcrossSecurityRows verifies on both Strong
+// and OS (Landlock) that when Root == "", dynamic binaries and host #!
+// scripts execute normally, ungranted directories (t.TempDir(), /tmp,
+// WorkDir) and ReadOnly grants are readable and write-denied, ReadWrite
+// grants and RuntimeDir are writable, and /dev/null + /dev/urandom I/O
+// and /proc/self/status reads succeed.
+func TestReadOnlyHostWithoutRootAcrossSecurityRows(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh available")
+	}
+	rows := []struct {
+		name  string
+		tier  Isolation
+		setup func(t *testing.T)
+	}{
+		{
+			name: "strong",
+			tier: Strong,
+			setup: func(t *testing.T) {
+				t.Helper()
+				requireUserns(t)
+				withHost(t, hostFacts{})
+			},
+		},
+		{
+			name: "os",
+			tier: OS,
+			setup: func(t *testing.T) {
+				t.Helper()
+				osHost(t)
+			},
+		},
+	}
+
+	for _, rowCase := range rows {
+		t.Run(rowCase.name, func(t *testing.T) {
+			rowCase.setup(t)
+			scriptDir := t.TempDir()
+			ungranted := t.TempDir()
+			wd := t.TempDir()
+			roDir := t.TempDir()
+			roFile := filepath.Join(t.TempDir(), "ro.txt")
+			rwDir := t.TempDir()
+			rtDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ungranted, "data"), []byte("host-data"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(roDir, "ro-data"), []byte("ro-dir"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(roFile, []byte("ro-file"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			scriptPath := filepath.Join(scriptDir, "probe.sh")
+			scriptBody := fmt.Sprintf("#!/bin/sh\nset -e\n"+
+				"cat %s/data >/dev/null && echo ungranted_read=ok\n"+
+				"if touch %s/deny 2>/dev/null; then echo ungranted_write=BAD; else echo ungranted_write=denied; fi\n"+
+				"if touch /tmp/sandbox-ro-host-$$ 2>/dev/null; then echo tmp_write=BAD; else echo tmp_write=denied; fi\n"+
+				"if touch ./wd-deny 2>/dev/null; then echo wd_write=BAD; else echo wd_write=denied; fi\n"+
+				"cat %s/ro-data >/dev/null && echo ro_dir_read=ok\n"+
+				"if touch %s/deny 2>/dev/null; then echo ro_dir_write=BAD; else echo ro_dir_write=denied; fi\n"+
+				"cat %s >/dev/null && echo ro_file_read=ok\n"+
+				"if sh -c 'echo x > %s' 2>/dev/null; then echo ro_file_write=BAD; else echo ro_file_write=denied; fi\n"+
+				"echo ok > %s/written && echo rw_write=ok\n"+
+				"echo ok > %s/sock-marker && echo rt_write=ok\n"+
+				"echo discard > /dev/null && head -c 8 /dev/urandom >/dev/null && echo dev_io=ok\n"+
+				"grep -q '^Name:' /proc/self/status && echo proc_status=ok\n"+
+				"if sh -c 'echo x > /proc/self/comm' 2>/dev/null; then echo proc_write=BAD; else echo proc_write=denied; fi\n",
+				ungranted, ungranted, roDir, roDir, roFile, roFile, rwDir, rtDir,
+			)
+			if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			var limits Limits
+			if cgroupPlacement(t) || (rowCase.tier == Strong && kernelAtLeast(5, 14)) {
+				limits = Limits{MaxProcs: 64}
+			}
+
+			var out bytes.Buffer
+			sb, err := New(Spec{
+				Exec:    scriptPath,
+				WorkDir: wd,
+				PathGrants: []PathGrant{
+					{Path: roDir, Access: ReadOnly},
+					{Path: roFile, Access: ReadOnly},
+					{Path: rwDir, Access: ReadWrite},
+				},
+				RuntimeDir: rtDir,
+				Limits:     limits,
+				Stdout:     &out,
+				Stderr:     &out,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := sb.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if sb.Tier() != rowCase.tier {
+				t.Fatalf("Tier = %v, want %v", sb.Tier(), rowCase.tier)
+			}
+			es, err := sb.Wait()
+			if err != nil || es.Code != 0 {
+				t.Fatalf("Wait = %+v, %v\noutput:\n%s", es, err, out.String())
+			}
+			f := facts(out.String())
+			for k, want := range map[string]string{
+				"ungranted_read":  "ok",
+				"ungranted_write": "denied",
+				"tmp_write":       "denied",
+				"wd_write":        "denied",
+				"ro_dir_read":     "ok",
+				"ro_dir_write":    "denied",
+				"ro_file_read":    "ok",
+				"ro_file_write":   "denied",
+				"rw_write":        "ok",
+				"rt_write":        "ok",
+				"dev_io":          "ok",
+				"proc_status":     "ok",
+				"proc_write":      "denied",
+			} {
+				if f[k] != want {
+					t.Errorf("%s = %q, want %q (full output:\n%s)", k, f[k], want, out.String())
+				}
+			}
+			if cgroupPlacement(t) {
+				st, err := sb.Stats()
+				if err != nil || st.Accounting != AccountingCgroups {
+					t.Errorf("Stats = %+v, %v; want AccountingCgroups", st, err)
+				}
+			}
+		})
+	}
+}
+
+// TestWithoutRootCgroupPidsMax verifies on both Strong and OS rows with
+// Root == "" that cgroup Limits{MaxProcs: 64} and fork enforcement
+// (pids.max) succeed and report AccountingCgroups even when Strong
+// remounts /sys/fs/cgroup MS_RDONLY.
+func TestWithoutRootCgroupPidsMax(t *testing.T) {
+	requireTree(t)
+	requireCgroups(t)
+	worldBin := filepath.Join(worldTree, "world")
+
+	for _, rowCase := range []struct {
+		name  string
+		tier  Isolation
+		setup func(t *testing.T)
+	}{
+		{
+			name: "strong",
+			tier: Strong,
+			setup: func(t *testing.T) {
+				t.Helper()
+				requireUserns(t)
+				withHost(t, hostFacts{})
+			},
+		},
+		{
+			name: "os",
+			tier: OS,
+			setup: func(t *testing.T) {
+				t.Helper()
+				osHost(t)
+			},
+		},
+	} {
+		t.Run(rowCase.name, func(t *testing.T) {
+			rowCase.setup(t)
+
+			var out bytes.Buffer
+			sb, err := New(Spec{
+				Exec:   worldBin,
+				Limits: Limits{MaxProcs: 64},
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if err != nil {
+				t.Fatalf("New(MaxProcs=64): %v", err)
+			}
+			if err := sb.Start(context.Background()); err != nil {
+				t.Fatalf("Start(MaxProcs=64): %v", err)
+			}
+			if sb.Tier() != rowCase.tier {
+				t.Fatalf("Tier = %v, want %v", sb.Tier(), rowCase.tier)
+			}
+			if es, err := sb.Wait(); err != nil || es.Code != 0 {
+				t.Fatalf("Wait(MaxProcs=64) = %+v, %v\n%s", es, err, out.String())
+			}
+			st, err := sb.Stats()
+			if err != nil || st.Accounting != AccountingCgroups {
+				t.Fatalf("Stats(MaxProcs=64) = %+v, %v; want AccountingCgroups", st, err)
+			}
+
+			out.Reset()
+			sbFork, err := New(Spec{
+				Exec:   worldBin,
+				Args:   []string{"fork"},
+				Env:    []string{"GOMAXPROCS=1"},
+				Limits: Limits{MaxProcs: 6},
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if err != nil {
+				t.Fatalf("New(MaxProcs=6): %v", err)
+			}
+			if err := sbFork.Start(context.Background()); err != nil {
+				t.Fatalf("Start(MaxProcs=6): %v", err)
+			}
+			if es, err := sbFork.Wait(); err != nil || es.Code != 0 {
+				t.Fatalf("Wait(MaxProcs=6) = %+v, %v\n%s", es, err, out.String())
+			}
+			if refused := facts(out.String())["fork-refused"]; refused == "" || refused == "0" {
+				t.Fatalf("no fork refused under MaxProcs=6: %q", out.String())
+			}
+			stFork, err := sbFork.Stats()
+			if err != nil || stFork.Accounting != AccountingCgroups || stFork.ForksRefused == 0 {
+				t.Fatalf("Stats(MaxProcs=6) = %+v, %v; want AccountingCgroups with ForksRefused > 0", stFork, err)
+			}
+		})
+	}
+}
+
+func chdirForTest(t *testing.T, dir string) {
+	t.Helper()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(orig); err != nil {
+			t.Errorf("restore cwd %s: %v", orig, err)
+		}
+	})
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("Chdir(%s): %v", dir, err)
+	}
+}
+
+// TestWithoutRootSubstrateRefusals verifies that when Root == "",
+// Strong refuses Exec at/beneath /proc or /dev and WorkDir beneath
+// /proc or /dev (direct or via intermediate symlink hops), and both
+// Strong and OS refuse any PathGrant or RuntimeDir targeting or hopping
+// through /proc or /dev, or (on OS) overlapping the five /dev substrate
+// devices by inode.
+func TestWithoutRootSubstrateRefusals(t *testing.T) {
+	requireTree(t)
+	worldBin := filepath.Join(worldTree, "world")
+	linkDir := t.TempDir()
+	linkToNull := filepath.Join(linkDir, "null-link")
+	if err := os.Symlink("/dev/null", linkToNull); err != nil {
+		t.Fatal(err)
+	}
+	linkToProcSelf := filepath.Join(linkDir, "proc-self-link")
+	if err := os.Symlink("/proc/self", linkToProcSelf); err != nil {
+		t.Fatal(err)
+	}
+	linkToProc1Exe := filepath.Join(linkDir, "exec-proc-1")
+	if err := os.Symlink("/proc/1/exe", linkToProc1Exe); err != nil {
+		t.Fatal(err)
+	}
+	linkToProcSelfExe := filepath.Join(linkDir, "exec-proc-self")
+	if err := os.Symlink("/proc/self/exe", linkToProcSelfExe); err != nil {
+		t.Fatal(err)
+	}
+	linkToProcSelfCwd := filepath.Join(linkDir, "proc-self-cwd-hop")
+	if err := os.Symlink("/proc/self/cwd", linkToProcSelfCwd); err != nil {
+		t.Fatal(err)
+	}
+
+	assertRefused := func(t *testing.T, spec Spec, want string) {
+		t.Helper()
+		sb, err := New(spec)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = sb.Start(context.Background())
+		if err == nil {
+			_ = sb.Destroy()
+			t.Fatalf("Start succeeded, want ErrUndeliverable (%s)", want)
+		}
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Start = %v, want ErrUndeliverable containing %q", err, want)
+		}
+	}
+	checkGrantHop := func(t *testing.T) {
+		t.Helper()
+		safeDir := t.TempDir()
+		roDir := t.TempDir()
+		chdirForTest(t, safeDir)
+		assertRefused(t, Spec{
+			Exec:       worldBin,
+			WorkDir:    roDir,
+			PathGrants: []PathGrant{{Path: linkToProcSelfCwd, Access: ReadWrite}},
+		}, "overlaps Linux execution substrate /proc")
+	}
+
+	t.Run("strong", func(t *testing.T) {
+		requireUserns(t)
+		withHost(t, hostFacts{})
+		for _, tc := range []struct {
+			name string
+			spec Spec
+			want string
+		}{
+			{"exec-proc-self-exe", Spec{Exec: "/proc/self/exe"}, "overlaps Linux execution substrate /proc"},
+			{"exec-symlink-proc-1-exe", Spec{Exec: linkToProc1Exe}, "overlaps Linux execution substrate /proc"},
+			{"exec-symlink-proc-self-exe", Spec{Exec: linkToProcSelfExe}, "overlaps Linux execution substrate /proc"},
+			{"exec-dev-null", Spec{Exec: "/dev/null"}, "overlaps Linux execution substrate /dev"},
+			{"workdir-under-proc", Spec{Exec: worldBin, WorkDir: "/proc/self"}, "lies beneath Linux execution substrate /proc"},
+			{"workdir-symlink-into-proc", Spec{Exec: worldBin, WorkDir: linkToProcSelf}, "lies beneath Linux execution substrate /proc"},
+			{"grant-root-slash", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/", Access: ReadOnly}}}, "overlaps Linux execution substrate /proc and /dev"},
+			{"grant-proc-self-cwd", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/proc/self/cwd", Access: ReadOnly}}}, "overlaps Linux execution substrate /proc"},
+			{"grant-dev-dir", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/dev", Access: ReadOnly}}}, "overlaps Linux execution substrate /dev"},
+			{"grant-dev-null", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/dev/null", Access: ReadOnly}}}, "overlaps Linux execution substrate /dev"},
+			{"grant-symlink-dev-null", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: linkToNull, Access: ReadOnly}}}, "overlaps Linux execution substrate /dev"},
+			{"grant-proc-version", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/proc/version", Access: ReadOnly}}}, "overlaps Linux execution substrate /proc"},
+			{"runtimedir-proc-self", Spec{Exec: worldBin, RuntimeDir: "/proc/self"}, "overlaps Linux execution substrate /proc"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assertRefused(t, tc.spec, tc.want)
+			})
+		}
+
+		for _, cwdCase := range []struct {
+			name string
+			dir  string
+		}{
+			{"from-dev", "/dev"},
+			{"from-tempdir", t.TempDir()},
+		} {
+			t.Run("workdir-hop-proc-self-cwd-"+cwdCase.name, func(t *testing.T) {
+				chdirForTest(t, cwdCase.dir)
+				assertRefused(t, Spec{Exec: worldBin, WorkDir: linkToProcSelfCwd}, "lies beneath Linux execution substrate /proc")
+			})
+		}
+
+		t.Run("grant-hop-proc-self-cwd", checkGrantHop)
+	})
+
+	t.Run("os", func(t *testing.T) {
+		osHost(t)
+		for _, tc := range []struct {
+			name string
+			spec Spec
+			want string
+		}{
+			{"grant-root-slash", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/", Access: ReadOnly}}}, "overlaps Linux execution substrate /proc and /dev"},
+			{"grant-proc-self-cwd", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/proc/self/cwd", Access: ReadOnly}}}, "overlaps Linux execution substrate /proc"},
+			{"grant-dev-dir", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/dev", Access: ReadOnly}}}, "overlaps Linux execution substrate /dev"},
+			{"grant-dev-null", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/dev/null", Access: ReadOnly}}}, "overlaps Linux execution substrate /dev"},
+			{"grant-symlink-dev-null", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: linkToNull, Access: ReadOnly}}}, "overlaps Linux execution substrate /dev"},
+			{"grant-proc-version", Spec{Exec: worldBin, PathGrants: []PathGrant{{Path: "/proc/version", Access: ReadOnly}}}, "overlaps Linux execution substrate /proc"},
+			{"runtimedir-proc-self", Spec{Exec: worldBin, RuntimeDir: "/proc/self"}, "overlaps Linux execution substrate /proc"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assertRefused(t, tc.spec, tc.want)
+			})
+		}
+
+		t.Run("grant-hop-proc-self-cwd", checkGrantHop)
+	})
+
+	if err := checkSubstrateBinds("/tree", []bind{{Source: "/tree", Target: "/tree"}}); !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "overlaps Linux execution substrate /proc and /dev") {
+		t.Fatalf("checkSubstrateBinds(rel == .) = %v, want ErrUndeliverable naming /proc and /dev", err)
+	}
+	missingSource := filepath.Join(t.TempDir(), "nonexistent-source")
+	if err := checkSubstrateBinds("/tree", []bind{{Source: missingSource, Target: "/tree/grant"}}); !errors.Is(err, ErrUndeliverable) {
+		t.Fatalf("checkSubstrateBinds(Host == \"\", missing Source) = %v, want ErrUndeliverable", err)
+	}
+}
+
+// TestWithoutRootInheritedWorkDir verifies that on Linux Strong with
+// Root == "" and WorkDir == "", the inherited caller cwd is validated
+// against /proc and /dev before cloning and re-entered on the active
+// post-bind / post-remount mount before exec.
+func TestWithoutRootInheritedWorkDir(t *testing.T) {
+	requireTree(t)
+	requireUserns(t)
+	withHost(t, hostFacts{})
+	worldBin := filepath.Join(worldTree, "world")
+
+	t.Run("cwd-in-dev-shm-refused", func(t *testing.T) {
+		fi, err := os.Stat("/dev/shm")
+		if err != nil || !fi.IsDir() {
+			t.Skip("/dev/shm not available as a directory")
+		}
+		chdirForTest(t, "/dev/shm")
+		sb, err := New(Spec{Exec: worldBin})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = sb.Start(context.Background())
+		if err == nil {
+			_ = sb.Destroy()
+			t.Fatal("Start succeeded from /dev/shm cwd, want ErrUndeliverable")
+		}
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "lies beneath Linux execution substrate /dev") {
+			t.Fatalf("Start err = %v, want ErrUndeliverable beneath /dev", err)
+		}
+	})
+
+	t.Run("cwd-in-proc-self-refused", func(t *testing.T) {
+		chdirForTest(t, "/proc/self")
+		sb, err := New(Spec{Exec: worldBin})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		err = sb.Start(context.Background())
+		if err == nil {
+			_ = sb.Destroy()
+			t.Fatal("Start succeeded from /proc/self cwd, want ErrUndeliverable")
+		}
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "lies beneath Linux execution substrate /proc") {
+			t.Fatalf("Start err = %v, want ErrUndeliverable beneath /proc", err)
+		}
+	})
+
+	t.Run("cwd-in-readwrite-grant-writable", func(t *testing.T) {
+		if _, err := os.Stat("/bin/sh"); err != nil {
+			t.Skip("no /bin/sh available")
+		}
+		rwDir := t.TempDir()
+		ungranted := t.TempDir()
+		chdirForTest(t, rwDir)
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:       "/bin/sh",
+			Args:       []string{"-c", "touch ./rel-ok && if touch " + ungranted + "/deny 2>/dev/null; then exit 1; fi"},
+			PathGrants: []PathGrant{{Path: rwDir, Access: ReadWrite}},
+			Stdout:     &out,
+			Stderr:     &out,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if sb.Tier() != Strong {
+			t.Fatalf("Tier = %v, want Strong", sb.Tier())
+		}
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v\n%s", es, err, out.String())
+		}
+		if _, err := os.Stat(filepath.Join(rwDir, "rel-ok")); err != nil {
+			t.Fatalf("relative write in ReadWrite cwd missing on host: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(ungranted, "deny")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ungranted write unexpectedly existed: %v", err)
+		}
+	})
+
+	t.Run("symlink-workdir-and-grant-from-dev-cwd", func(t *testing.T) {
+		rwDir := t.TempDir()
+		linkDir := t.TempDir()
+		wdLink := filepath.Join(linkDir, "wd-link")
+		if err := os.Symlink(rwDir, wdLink); err != nil {
+			t.Fatal(err)
+		}
+		chdirForTest(t, "/dev")
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:       worldBin,
+			Args:       []string{"", wdLink},
+			WorkDir:    wdLink,
+			PathGrants: []PathGrant{{Path: wdLink, Access: ReadWrite}},
+			Stdout:     &out,
+			Stderr:     &out,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v\n%s", es, err, out.String())
+		}
+		f := facts(out.String())
+		canonRW, err := canonical(rwDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f["cwd"] != canonRW || f["rw-write-err"] != "false" {
+			t.Fatalf("cwd=%q (want %q) rw-write-err=%q", f["cwd"], canonRW, f["rw-write-err"])
+		}
+	})
+}
+
+// TestStrongReadOnlyMountsCarryNodev verifies that Strong's read-only
+// remounts (without Root, under an unstaged Root, and under a staged
+// Root) stamp both ST_RDONLY and ST_NODEV on "/" and on ReadOnly
+// directory and file grants, while leaving MountSubstrate's /dev
+// pseudo-devices open for character-device I/O (ST_RDONLY without
+// ST_NODEV).
+func TestStrongReadOnlyMountsCarryNodev(t *testing.T) {
+	requireTree(t)
+	requireUserns(t)
+	withHost(t, hostFacts{})
+	worldBin := filepath.Join(worldTree, "world")
+
+	nonNodevDir := func(t *testing.T) string {
+		t.Helper()
+		var sfs unix.Statfs_t
+		if err := unix.Statfs("/var/tmp", &sfs); err == nil && sfs.Flags&unix.ST_NODEV == 0 {
+			if d, merr := os.MkdirTemp("/var/tmp", "sandbox-nodev-*"); merr == nil {
+				t.Cleanup(func() { _ = os.RemoveAll(d) })
+				cd, cerr := canonical(d)
+				if cerr != nil {
+					t.Fatal(cerr)
+				}
+				return cd
+			}
+		}
+		cd, err := canonical(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cd
+	}
+
+	for _, mode := range []struct {
+		name   string
+		rooted bool
+		staged bool
+	}{
+		{"without-root", false, false},
+		{"with-root-unstaged", true, false},
+		{"with-root-staged", true, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			roDir := nonNodevDir(t)
+			roFileDir := nonNodevDir(t)
+			roFile := filepath.Join(roFileDir, "ro.txt")
+			if err := os.WriteFile(roFile, []byte("ro"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			probes := []string{"/", roDir, roFile, "/dev/null"}
+			spec := Spec{
+				Exec: worldBin,
+				Args: append([]string{"statfs"}, probes...),
+				PathGrants: []PathGrant{
+					{Path: roDir, Access: ReadOnly},
+					{Path: roFile, Access: ReadOnly},
+				},
+			}
+			if mode.rooted {
+				tree := nonNodevDir(t)
+				if err := os.CopyFS(tree, os.DirFS(worldTree)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(tree, roDir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if !mode.staged {
+					for _, sub := range []string{"proc", "dev"} {
+						if err := os.Mkdir(filepath.Join(tree, sub), 0o555); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else {
+					probes = append(probes, "/etc")
+				}
+				treeROFile := filepath.Join(tree, roFile)
+				if err := os.MkdirAll(filepath.Dir(treeROFile), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(treeROFile, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				spec.Root = tree
+				spec.Exec = "/world"
+				spec.Args = append([]string{"statfs"}, probes...)
+			}
+
+			var out bytes.Buffer
+			spec.Stdout = &out
+			spec.Stderr = &out
+			sb, err := New(spec)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := sb.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if es, err := sb.Wait(); err != nil || es.Code != 0 {
+				t.Fatalf("Wait = %+v, %v\n%s", es, err, out.String())
+			}
+			f := facts(out.String())
+			for _, p := range probes {
+				want := "rdonly:true,nodev:true"
+				if p == "/dev/null" {
+					want = "rdonly:true,nodev:false"
+				}
+				if f[p] != want {
+					t.Errorf("statfs(%s) = %q, want %q (output:\n%s)", p, f[p], want, out.String())
+				}
+			}
+		})
+	}
+}
+
+// TestStrongExecAndWorkDirSymlinkBeforeDotDot verifies that
+// checkStrongExecAndWorkDir resolves symlinks before ".." (matching the
+// kernel) rather than lexically pre-cleaning stated paths, so a path
+// such as "/current/../dev/world" whose "current" symlink jumps into a
+// deeper directory "/opt/pkg/v1" resolves to "/opt/pkg/dev/world"
+// instead of being falsely rejected as colliding with "/dev".
+func TestStrongExecAndWorkDirSymlinkBeforeDotDot(t *testing.T) {
+	requireTree(t)
+	worldBytes, err := os.ReadFile(filepath.Join(worldTree, "world"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(info), " /dev/shm ") {
-		t.Skip("/dev/shm is not a mount here; no submount to prove the recursion on")
-	}
-	out.Reset()
-	sb, err = New(Spec{
-		Exec:       "/bin/sh",
-		Args:       []string{"-c", "touch /dev/shm/sandbox-probe 2>/dev/null && echo shm=writable || echo shm=readonly"},
-		PathGrants: []PathGrant{{Path: "/dev", Access: ReadOnly}},
-		Stdout:     &out,
-		Stderr:     &out,
+
+	t.Run("with-root", func(t *testing.T) {
+		tree := worldFixture(t)
+		for _, d := range []string{
+			filepath.Join(tree, "opt", "pkg", "v1"),
+			filepath.Join(tree, "opt", "pkg", "dev", "sub"),
+		} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(tree, "opt", "pkg", "dev", "world"), worldBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/opt/pkg/v1", filepath.Join(tree, "current")); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := Spec{
+			Root:    tree,
+			Exec:    "/current/../dev/world",
+			WorkDir: "/current/../dev/sub",
+		}
+		w, err := resolveWorld(spec, strongRow(), 0)
+		if err != nil {
+			t.Fatalf("resolveWorld: %v", err)
+		}
+		if w.workDir != "/opt/pkg/dev/sub" {
+			t.Fatalf("w.workDir = %q, want /opt/pkg/dev/sub", w.workDir)
+		}
+
+		var out bytes.Buffer
+		spec.Stdout = &out
+		spec.Stderr = &out
+		sb, err := New(spec)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		startOrSkip(t, sb)
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v\n%s", es, err, out.String())
+		}
+		f := facts(out.String())
+		if f["cwd"] != "/opt/pkg/dev/sub" || f["proc-exe"] != "/opt/pkg/dev/world" {
+			t.Fatalf("cwd=%q proc-exe=%q, want /opt/pkg/dev/sub and /opt/pkg/dev/world", f["cwd"], f["proc-exe"])
+		}
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	startOrSkip(t, sb)
-	if es, err := sb.Wait(); err != nil || es.Code != 0 {
-		t.Fatalf("Wait: %v %+v %s", err, es, out.String())
-	}
-	if !strings.Contains(out.String(), "shm=readonly") {
-		t.Fatalf("read-only grant left its submount writable: %q", out.String())
-	}
+
+	t.Run("without-root", func(t *testing.T) {
+		tmp, err := canonical(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []string{
+			filepath.Join(tmp, "opt", "pkg", "v1"),
+			filepath.Join(tmp, "opt", "pkg", "dev", "sub"),
+		} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		toolPath := filepath.Join(tmp, "opt", "pkg", "dev", "tool")
+		if err := os.WriteFile(toolPath, worldBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(tmp, "opt", "pkg", "v1"), filepath.Join(tmp, "current")); err != nil {
+			t.Fatal(err)
+		}
+
+		wantWD := filepath.Join(tmp, "opt", "pkg", "dev", "sub")
+		spec := Spec{
+			Exec:    tmp + "/current/../dev/tool",
+			WorkDir: tmp + "/current/../dev/sub",
+		}
+		w, err := resolveWorld(spec, strongRow(), 0)
+		if err != nil {
+			t.Fatalf("resolveWorld(current/..): %v", err)
+		}
+		if w.workDir != wantWD {
+			t.Fatalf("w.workDir = %q, want %q", w.workDir, wantWD)
+		}
+
+		// Also verify a deeper symlink jump where filepath.Clean of the
+		// stated rootless paths collapses directly to "/dev/tool" and
+		// "/dev/sub", while kernel symlink-first traversal stays under tmp.
+		depth := len(strings.Split(strings.Trim(tmp, "/"), "/"))
+		deepTarget := filepath.Join(tmp, "opt", "pkg") + strings.Repeat("/v", depth+1)
+		if err := os.MkdirAll(deepTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(deepTarget, filepath.Join(tmp, "deep")); err != nil {
+			t.Fatal(err)
+		}
+		up := strings.Repeat("../", depth+1)
+		deepExec := tmp + "/deep/" + up + "dev/tool"
+		deepWD := tmp + "/deep/" + up + "dev/sub"
+		if filepath.Clean(deepExec) != "/dev/tool" || filepath.Clean(deepWD) != "/dev/sub" {
+			t.Fatalf("lexical clean = (%q, %q), want (/dev/tool, /dev/sub)", filepath.Clean(deepExec), filepath.Clean(deepWD))
+		}
+		deepSpec := Spec{Exec: deepExec, WorkDir: deepWD}
+		wDeep, err := resolveWorld(deepSpec, strongRow(), 0)
+		if err != nil {
+			t.Fatalf("resolveWorld(deep/..): %v", err)
+		}
+		if wDeep.workDir != wantWD {
+			t.Fatalf("wDeep.workDir = %q, want %q", wDeep.workDir, wantWD)
+		}
+
+		var out bytes.Buffer
+		deepSpec.Stdout = &out
+		deepSpec.Stderr = &out
+		sb, err := New(deepSpec)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		startOrSkip(t, sb)
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v\n%s", es, err, out.String())
+		}
+		f := facts(out.String())
+		if f["cwd"] != wantWD || f["proc-exe"] != toolPath {
+			t.Fatalf("cwd=%q proc-exe=%q, want %q and %q", f["cwd"], f["proc-exe"], wantWD, toolPath)
+		}
+	})
 }
 
 // Start returns once the target is execed, not when it exits: the
@@ -881,6 +1826,31 @@ func TestSymlinkedSpellingsStillReadOnly(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "grant=readonly") {
 		t.Fatalf("read-only grant through a symlinked host path: %q", out.String())
+	}
+	// A ReadWrite grant stated through a symlinked host path binds at
+	// its canonical target so RemountHostReadOnly preserves writability
+	// there while ungranted host paths remain read-only.
+	ungranted := t.TempDir()
+	out.Reset()
+	sb, err = New(Spec{
+		Exec:       "/bin/sh",
+		Args:       []string{"-c", "touch " + link + "/rw-ok && echo grant=writable; (touch " + ungranted + "/x 2>/dev/null && echo host=writable || echo host=readonly)"},
+		PathGrants: []PathGrant{{Path: link, Access: ReadWrite}},
+		Stdout:     &out,
+		Stderr:     &out,
+	})
+	if err != nil {
+		t.Fatalf("New(ReadWrite symlink): %v", err)
+	}
+	startOrSkip(t, sb)
+	if es, err := sb.Wait(); err != nil || es.Code != 0 {
+		t.Fatalf("Wait(ReadWrite symlink): %v %+v %s", err, es, out.String())
+	}
+	if !strings.Contains(out.String(), "grant=writable") || !strings.Contains(out.String(), "host=readonly") {
+		t.Fatalf("read-write grant through a symlinked host path: %q", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(real, "rw-ok")); err != nil {
+		t.Fatalf("symlinked ReadWrite grant file missing in canonical target: %v", err)
 	}
 	// Two spellings of one directory, or a link into another grant's
 	// subtree, are overlapping intents however they are spelled.
@@ -2684,15 +3654,27 @@ func TestOSRowWorld(t *testing.T) {
 	}
 }
 
-// Without a Root the OS row's allowlist is the caller's whole world:
-// the host's root and /proc are readable, the environment is
-// inherited, the network is granted where stated and denied at the
-// socket where not; the tier is OS.
+// Without a Root the OS row allowlists "/" read and execute plus the
+// five basic /dev pseudo-devices read/write (and any explicit grants):
+// the host's root and /proc are readable while writes outside ReadWrite
+// grants and RuntimeDir are denied, the environment is inherited, and
+// the network is granted where stated and denied at the socket where
+// not; the tier is OS.
 func TestOSRowWithoutRoot(t *testing.T) {
 	osHost(t)
+	ungrantedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ungrantedDir, "marker"), []byte("granted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, network := range []bool{false, true} {
 		var out bytes.Buffer
-		sb, err := New(Spec{Exec: filepath.Join(worldTree, "world"), Network: network, Stdout: &out, Stderr: os.Stderr})
+		sb, err := New(Spec{
+			Exec:    filepath.Join(worldTree, "world"),
+			Args:    []string{ungrantedDir},
+			Network: network,
+			Stdout:  &out,
+			Stderr:  os.Stderr,
+		})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -2709,6 +3691,14 @@ func TestOSRowWithoutRoot(t *testing.T) {
 		if f["proc-read"] != "ok" || f["root"] == "" || f["env"] == "0" {
 			t.Errorf("network=%v: the world is not the host's: proc-read=%q root=%q env=%q", network, f["proc-read"], f["root"], f["env"])
 		}
+		if f["ro-read"] != `"granted"` || f["ro-read-err"] != "false" || f["ro-write-err"] != "true" {
+			t.Errorf("network=%v: caller-owned ungranted dir: ro-read=%q ro-read-err=%q ro-write-err=%q",
+				network, f["ro-read"], f["ro-read-err"], f["ro-write-err"])
+		}
+		if f["proc-write"] != syscall.EACCES.Error() || f["dev-urandom"] != "ok" || f["dev-null-write"] != "ok" || f["dev-dir-write-err"] != "true" || f["write-root-err"] != "true" || f["mkdir-root-err"] != "true" {
+			t.Errorf("network=%v: host write confinement failed: proc-write=%q dev-urandom=%q dev-null-write=%q dev-dir-write-err=%q write-root-err=%q mkdir-root-err=%q",
+				network, f["proc-write"], f["dev-urandom"], f["dev-null-write"], f["dev-dir-write-err"], f["write-root-err"], f["mkdir-root-err"])
+		}
 		wantInet := syscall.EAFNOSUPPORT.Error()
 		if network {
 			wantInet = "ok"
@@ -2723,12 +3713,11 @@ func TestOSRowWithoutRoot(t *testing.T) {
 }
 
 // The OS row refuses before anything runs what it cannot deliver: a
-// hostname, which it has no namespace to present; a read-only grant
-// without a Root, which its allowlist of the whole world cannot make
-// so; and, under a Root, an entrypoint the kernel could not load
-// without the image-absolute layout — a script, a dynamically linked
-// executable — or one built for a foreign machine. A read-only grant
-// under a Root runs.
+// hostname, which it has no namespace to present; and, under a Root,
+// an entrypoint the kernel could not load without the image-absolute
+// layout — a script, a dynamically linked executable — or one built
+// for a foreign machine. A read-only grant runs both under a Root and
+// without one.
 func TestOSRowRefusesUndeliverable(t *testing.T) {
 	osHost(t)
 	roHost := t.TempDir()
@@ -2746,7 +3735,6 @@ func TestOSRowRefusesUndeliverable(t *testing.T) {
 		want string
 	}{
 		{"hostname", Spec{Exec: filepath.Join(tree, "world"), Network: true, Hostname: "x"}, "presents no hostname"},
-		{"read-only grant without a root", Spec{Exec: filepath.Join(tree, "world"), Network: true, PathGrants: []PathGrant{{Path: filepath.Join(tree, "grant-ro"), Access: ReadOnly}}}, "read-only without a Root"},
 		{"script", Spec{Exec: "/bin/script", Root: tree}, "static ELF entrypoints from the tree only"},
 		{"dynamic", Spec{Exec: "/bin/dynamic", Root: tree}, "dynamically linked"},
 	}
@@ -2765,15 +3753,20 @@ func TestOSRowRefusesUndeliverable(t *testing.T) {
 			}
 		})
 	}
-	sb, err := New(Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: roHost, Access: ReadOnly}}, Stdout: io.Discard, Stderr: io.Discard})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sb.Start(context.Background()); err != nil {
-		t.Fatalf("a read-only grant under a Root: %v", err)
-	}
-	if es, err := sb.Wait(); err != nil || es.Code != 0 {
-		t.Fatalf("Wait: %+v %v", es, err)
+	for _, spec := range []Spec{
+		{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: roHost, Access: ReadOnly}}, Stdout: io.Discard, Stderr: io.Discard},
+		{Exec: filepath.Join(tree, "world"), PathGrants: []PathGrant{{Path: roHost, Access: ReadOnly}}, Stdout: io.Discard, Stderr: io.Discard},
+	} {
+		sb, err := New(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("read-only grant (Root=%q): %v", spec.Root, err)
+		}
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait (Root=%q): %+v %v", spec.Root, es, err)
+		}
 	}
 }
 
@@ -2834,16 +3827,18 @@ func TestCheckStaticELF(t *testing.T) {
 	}
 }
 
-// The OS row's allowlist over a resolved world: the tree readable
-// and executable, the five basic /dev pseudo-devices read/write, a
-// read-only grant readable and executable, a read-write grant and
-// the rendezvous directory with every right; without a tree, "/"
-// with every right.
+// The OS row's allowlist over a resolved world: the tree (or "/" when
+// no tree is stated) readable and executable, the five basic /dev
+// pseudo-devices read/write, a read-only grant readable and executable,
+// and a read-write grant and the rendezvous directory with every right.
 func TestLandlockRules(t *testing.T) {
 	readExec := nslinux.LandlockRead() | nslinux.LandlockExecute()
 	devRW := nslinux.LandlockDeviceRW()
 	everything := nslinux.LandlockFS(3)
-	binds := []bind{{Source: "/ro", Target: "/tree/ro", ReadOnly: true}, {Source: "/rw", Target: "/tree/rw"}}
+	binds := []bind{
+		{Source: "/ro", Target: "/tree/ro", ReadOnly: true},
+		{Source: "/hop", Host: "/real/rw", Target: "/tree/hop"},
+	}
 	got := landlockRules("/tree", binds, 3)
 	want := []nslinux.LandlockRule{
 		{Path: "/tree", Access: readExec},
@@ -2853,13 +3848,22 @@ func TestLandlockRules(t *testing.T) {
 		{Path: "/dev/random", Access: devRW},
 		{Path: "/dev/urandom", Access: devRW},
 		{Path: "/ro", Access: readExec},
-		{Path: "/rw", Access: everything},
+		{Path: "/real/rw", Access: everything},
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("rules under a root = %v, want %v", got, want)
 	}
-	got = landlockRules("", binds[1:], 3)
-	want = []nslinux.LandlockRule{{Path: "/", Access: everything}, {Path: "/rw", Access: everything}}
+	got = landlockRules("", binds, 3)
+	want = []nslinux.LandlockRule{
+		{Path: "/", Access: readExec},
+		{Path: "/dev/null", Access: devRW},
+		{Path: "/dev/zero", Access: devRW},
+		{Path: "/dev/full", Access: devRW},
+		{Path: "/dev/random", Access: devRW},
+		{Path: "/dev/urandom", Access: devRW},
+		{Path: "/ro", Access: readExec},
+		{Path: "/real/rw", Access: everything},
+	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("rules without a root = %v, want %v", got, want)
 	}
@@ -3059,6 +4063,9 @@ func TestContainmentByIdentity(t *testing.T) {
 			t.Fatalf("the namespaced child: %v\n%s", err, out)
 		}
 		return
+	}
+	if err := nslinux.PrivatizeMounts(); err != nil {
+		t.Fatalf("PrivatizeMounts: %v", err)
 	}
 	parent := t.TempDir()
 	tree := filepath.Join(parent, "tree")
@@ -3305,6 +4312,19 @@ func TestContainmentByIdentity(t *testing.T) {
 			errc <- fmt.Errorf("a barred filesystem beneath a grant: %v, want refused as unjudged", err)
 			return
 		}
+		// Without a Root, a single grant or single rendezvous directory
+		// holding a caller-barred submount is refused as unjudged even
+		// when no tree or second grant exists to pair it against.
+		_, err = resolveTree(Spec{Exec: "/bin/true", PathGrants: []PathGrant{{Path: own, Access: ReadWrite}}}, none)
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "grant "+own+": its spelling ") || !strings.Contains(err.Error(), "cannot be read (permission denied), so what it names is not judged") {
+			errc <- fmt.Errorf("a single rootless grant holding a barred submount: %v, want refused as unjudged", err)
+			return
+		}
+		_, err = resolveTree(Spec{Exec: "/bin/true", RuntimeDir: own}, none)
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "runtime dir "+own+": its spelling ") || !strings.Contains(err.Error(), "cannot be read (permission denied), so what it names is not judged") {
+			errc <- fmt.Errorf("a single rootless runtime dir holding a barred submount: %v, want refused as unjudged", err)
+			return
+		}
 		// The tree's own origin barred: a tree reached through a bind
 		// of its parent, the parent's own spelling closed, is not
 		// judged against a grant above that spelling.
@@ -3326,6 +4346,397 @@ func TestContainmentByIdentity(t *testing.T) {
 	}
 	if _, err := resolveTree(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: other, Access: ReadWrite}}}, none); err != nil {
 		t.Errorf("a directory through the alias, granted alone: %v", err)
+	}
+	// Bind mounts of /proc, /dev (or /dev/shm), and /dev/null onto clean
+	// paths outside /proc and /dev — or mounted beneath a clean granted
+	// directory — carry no symlink hop through /proc or /dev, and are
+	// refused by host-entry identity and mount-origin lineage on both
+	// Strong and OS rows, with and without a Root.
+	requireTree(t)
+	worldBin := filepath.Join(worldTree, "world")
+
+	hasUntriggeredAutofs := func(dir string) bool {
+		m, rerr := readMounts()
+		if rerr != nil {
+			return true
+		}
+		for _, mb := range m.beneath(dir) {
+			if errors.Is(mb.err, errUntriggered) {
+				return true
+			}
+		}
+		return false
+	}
+
+	type substrateBindCase struct {
+		name  string
+		path  string
+		isDir bool
+		want  string
+	}
+	var bindCases []substrateBindCase
+
+	boundProcSub := filepath.Join(t.TempDir(), "bound-proc-kernel")
+	if err := os.Mkdir(boundProcSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount("/proc/sys/kernel", boundProcSub, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mounting /proc/sys/kernel at %s: %v", boundProcSub, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(boundProcSub, 0) })
+	bindCases = append(bindCases, substrateBindCase{"bound-proc-sub", boundProcSub, true, "overlaps Linux execution substrate /proc"})
+
+	if !hasUntriggeredAutofs("/proc") {
+		boundProc := filepath.Join(t.TempDir(), "bound-proc")
+		if err := os.Mkdir(boundProc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mount("/proc", boundProc, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			t.Fatalf("bind-mounting /proc at %s: %v", boundProc, err)
+		}
+		t.Cleanup(func() { syscall.Unmount(boundProc, syscall.MNT_DETACH) })
+		bindCases = append(bindCases, substrateBindCase{"bound-proc", boundProc, true, "overlaps Linux execution substrate /proc"})
+	}
+
+	if fi, serr := os.Stat("/dev/shm"); serr == nil && fi.IsDir() {
+		boundDevShm := filepath.Join(t.TempDir(), "bound-dev-shm")
+		if err := os.Mkdir(boundDevShm, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mount("/dev/shm", boundDevShm, "", syscall.MS_BIND, ""); err != nil {
+			t.Fatalf("bind-mounting /dev/shm at %s: %v", boundDevShm, err)
+		}
+		t.Cleanup(func() { syscall.Unmount(boundDevShm, 0) })
+		bindCases = append(bindCases, substrateBindCase{"bound-dev-shm", boundDevShm, true, "overlaps Linux execution substrate /dev"})
+	}
+	if !hasUntriggeredAutofs("/dev") {
+		boundDev := filepath.Join(t.TempDir(), "bound-dev")
+		if err := os.Mkdir(boundDev, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mount("/dev", boundDev, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			t.Fatalf("bind-mounting /dev at %s: %v", boundDev, err)
+		}
+		t.Cleanup(func() { syscall.Unmount(boundDev, syscall.MNT_DETACH) })
+		bindCases = append(bindCases, substrateBindCase{"bound-dev", boundDev, true, "overlaps Linux execution substrate /dev"})
+	}
+
+	boundNull := filepath.Join(t.TempDir(), "bound-null")
+	if err := os.WriteFile(boundNull, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount("/dev/null", boundNull, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mounting /dev/null at %s: %v", boundNull, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(boundNull, 0) })
+	bindCases = append(bindCases, substrateBindCase{"bound-null", boundNull, false, "overlaps Linux execution substrate /dev/null"})
+
+	holder := t.TempDir()
+	holderProc := filepath.Join(holder, "proc")
+	if err := os.Mkdir(holderProc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount("/proc/sys/kernel", holderProc, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mounting /proc/sys/kernel at %s: %v", holderProc, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(holderProc, 0) })
+	bindCases = append(bindCases, substrateBindCase{"holder-proc-submount", holder, true, "overlaps Linux execution substrate /proc"})
+
+	if !hasUntriggeredAutofs("/proc") {
+		holderFull := t.TempDir()
+		holderFullProc := filepath.Join(holderFull, "proc")
+		if err := os.Mkdir(holderFullProc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mount("/proc", holderFullProc, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			t.Fatalf("bind-mounting /proc at %s: %v", holderFullProc, err)
+		}
+		t.Cleanup(func() { syscall.Unmount(holderFullProc, syscall.MNT_DETACH) })
+		bindCases = append(bindCases, substrateBindCase{"holder-full-proc-submount", holderFull, true, "overlaps Linux execution substrate /proc"})
+	}
+
+	subTree := worldFixture(t)
+	for _, bc := range bindCases {
+		target := filepath.Join(subTree, bc.path)
+		if bc.isDir {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	for _, rowCase := range []struct {
+		name string
+		r    row
+	}{
+		{"strong", strongRow()},
+		{"os", osRow()},
+	} {
+		for _, rootCase := range []struct {
+			name string
+			root string
+			exec string
+		}{
+			{"without-root", "", worldBin},
+			{"with-root", subTree, "/world"},
+		} {
+			for _, access := range []Access{ReadOnly, ReadWrite} {
+				for _, bc := range bindCases {
+					spec := Spec{
+						Root:       rootCase.root,
+						Exec:       rootCase.exec,
+						PathGrants: []PathGrant{{Path: bc.path, Access: access}},
+					}
+					_, rerr := resolveWorld(spec, rowCase.r, 3)
+					if !errors.Is(rerr, ErrUndeliverable) || !strings.Contains(rerr.Error(), bc.want) {
+						t.Errorf("%s/%s/access=%v/%s: resolveWorld = %v, want ErrUndeliverable containing %q",
+							rowCase.name, rootCase.name, access, bc.name, rerr, bc.want)
+					}
+				}
+			}
+			for _, bc := range bindCases {
+				if !bc.isDir {
+					continue
+				}
+				spec := Spec{
+					Root:       rootCase.root,
+					Exec:       rootCase.exec,
+					RuntimeDir: bc.path,
+				}
+				_, rerr := resolveWorld(spec, rowCase.r, 3)
+				if !errors.Is(rerr, ErrUndeliverable) || !strings.Contains(rerr.Error(), bc.want) {
+					t.Errorf("%s/%s/runtimeDir/%s: resolveWorld = %v, want ErrUndeliverable containing %q",
+						rowCase.name, rootCase.name, bc.name, rerr, bc.want)
+				}
+			}
+		}
+	}
+
+	tw, err := resolveTree(Spec{Exec: "/bin/true", PathGrants: []PathGrant{{Path: boundNull, Access: ReadOnly}}}, none)
+	if err != nil {
+		t.Fatalf("resolveTree(bound /dev/null): %v", err)
+	}
+	if err := checkOSRootSubstrate("", tw); !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "overlaps Linux execution substrate /dev/null") {
+		t.Errorf("checkOSRootSubstrate(bound /dev/null) = %v, want ErrUndeliverable naming /dev/null", err)
+	}
+	if err := tw.checkSubstrateDevices("writable substrate device", []string{"/dev/nonexistent-substrate-device", "/dev/null"}, true, true); !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "read-only grant "+boundNull+" overlaps writable substrate device /dev/null") {
+		t.Errorf("checkSubstrateDevices(readOnlyOnly, ignoreMissing) = %v, want read-only grant overlap naming /dev/null", err)
+	}
+
+	// A stated Root equal to a bind-mount of /dev or /proc (or a /proc
+	// subdirectory), or a clean Root containing a submount that binds
+	// /proc/sys/kernel or /dev/null, is refused with ErrUndeliverable on
+	// both Strong and OS rows.
+	type substrateRootCase struct {
+		name string
+		root string
+		exec string
+		want string
+	}
+	var rootCases []substrateRootCase
+	mountBoundSubstrateRoot := func(dirName, srcDir, execEntry string, mountFlags, unmountFlags uintptr) string {
+		dst := filepath.Join(t.TempDir(), dirName)
+		if err := os.Mkdir(dst, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mount(srcDir, dst, "", mountFlags, ""); err != nil {
+			t.Fatalf("bind-mounting %s at %s: %v", srcDir, dst, err)
+		}
+		t.Cleanup(func() { syscall.Unmount(dst, int(unmountFlags)) })
+		execTarget := filepath.Join(dst, execEntry)
+		if err := syscall.Mount(worldBin, execTarget, "", syscall.MS_BIND, ""); err != nil {
+			t.Fatalf("bind-mounting world onto %s: %v", execTarget, err)
+		}
+		t.Cleanup(func() { syscall.Unmount(execTarget, 0) })
+		return dst
+	}
+
+	if !hasUntriggeredAutofs("/dev") {
+		rootBoundDev := mountBoundSubstrateRoot("root-bound-dev", "/dev", "null", syscall.MS_BIND|syscall.MS_REC, syscall.MNT_DETACH)
+		rootCases = append(rootCases, substrateRootCase{"root-is-bound-dev", rootBoundDev, "/null", "overlaps Linux execution substrate /dev"})
+	}
+	rootBoundProcSub := mountBoundSubstrateRoot("root-bound-proc-kernel", "/proc/sys/kernel", "ostype", syscall.MS_BIND, 0)
+	rootCases = append(rootCases, substrateRootCase{"root-is-bound-proc-kernel", rootBoundProcSub, "/ostype", "overlaps Linux execution substrate /proc"})
+	if !hasUntriggeredAutofs("/proc") {
+		rootBoundProc := mountBoundSubstrateRoot("root-bound-proc", "/proc", "version", syscall.MS_BIND|syscall.MS_REC, syscall.MNT_DETACH)
+		rootCases = append(rootCases, substrateRootCase{"root-is-bound-proc", rootBoundProc, "/version", "overlaps Linux execution substrate /proc"})
+	}
+
+	treeWithProcSub := worldFixture(t)
+	hostProcPoint := filepath.Join(treeWithProcSub, "hostproc")
+	if err := os.Mkdir(hostProcPoint, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount("/proc/sys/kernel", hostProcPoint, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mounting /proc/sys/kernel at %s: %v", hostProcPoint, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(hostProcPoint, 0) })
+	rootCases = append(rootCases, substrateRootCase{"root-submount-proc-kernel", treeWithProcSub, "/world", "overlaps Linux execution substrate /proc"})
+
+	treeWithDevNull := worldFixture(t)
+	devNullPoint := filepath.Join(treeWithDevNull, "devnull")
+	if err := os.WriteFile(devNullPoint, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount("/dev/null", devNullPoint, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mounting /dev/null at %s: %v", devNullPoint, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(devNullPoint, 0) })
+	rootCases = append(rootCases, substrateRootCase{"root-submount-dev-null", treeWithDevNull, "/world", "overlaps Linux execution substrate /dev/null"})
+
+	for _, rowCase := range []struct {
+		name string
+		r    row
+	}{
+		{"strong", strongRow()},
+		{"os", osRow()},
+	} {
+		for _, rc := range rootCases {
+			spec := Spec{Root: rc.root, Exec: rc.exec}
+			if _, rerr := resolveWorld(spec, rowCase.r, 3); !errors.Is(rerr, ErrUndeliverable) || !strings.Contains(rerr.Error(), rc.want) {
+				t.Errorf("%s/%s: resolveWorld = %v, want ErrUndeliverable containing %q", rowCase.name, rc.name, rerr, rc.want)
+			}
+		}
+	}
+
+	// An unstaged Root (already carrying real /proc and /dev directories,
+	// StageRoot == false) with a writable non-nodev bind submount at
+	// tree/sub and a separate ReadWrite PathGrant has /sub remounted
+	// MS_RDONLY | MS_NODEV inside Strong while the ReadWrite grant stays
+	// writable and the host backing directory remains writable outside.
+	nonNodevTempDir := func() string {
+		var sfs unix.Statfs_t
+		if err := unix.Statfs("/var/tmp", &sfs); err == nil && sfs.Flags&unix.ST_NODEV == 0 {
+			if d, merr := os.MkdirTemp("/var/tmp", "sandbox-unstaged-sub-*"); merr == nil {
+				t.Cleanup(func() { _ = os.RemoveAll(d) })
+				cd, cerr := canonical(d)
+				if cerr != nil {
+					t.Fatal(cerr)
+				}
+				return cd
+			}
+		}
+		cd, err := canonical(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cd
+	}
+
+	unstagedTree := nonNodevTempDir()
+	if err := os.CopyFS(unstagedTree, os.DirFS(worldTree)); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"proc", "dev"} {
+		if err := os.Mkdir(filepath.Join(unstagedTree, sub), 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subBacking := nonNodevTempDir()
+	subMount := filepath.Join(unstagedTree, "sub")
+	if err := os.Mkdir(subMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount(subBacking, subMount, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mounting writable submount at %s: %v", subMount, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(subMount, 0) })
+	var preSfs unix.Statfs_t
+	if err := unix.Statfs(subMount, &preSfs); err != nil {
+		t.Fatalf("statfs(%s) before Start: %v", subMount, err)
+	}
+	if preSfs.Flags&unix.ST_RDONLY != 0 {
+		t.Fatalf("submount %s unexpectedly read-only before Start: flags=%#x", subMount, preSfs.Flags)
+	}
+
+	rwHost := nonNodevTempDir()
+	if err := os.MkdirAll(filepath.Join(unstagedTree, rwHost), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	unstagedSpec := Spec{
+		Root:       unstagedTree,
+		Exec:       "/world",
+		PathGrants: []PathGrant{{Path: rwHost, Access: ReadWrite}},
+	}
+	resolvedUnstaged, err := resolveWorld(unstagedSpec, strongRow(), 0)
+	if err != nil {
+		t.Fatalf("resolveWorld(unstaged submount): %v", err)
+	}
+	if resolvedUnstaged.stageRoot {
+		t.Fatal("resolveWorld marked unstagedTree with proc and dev as stageRoot=true")
+	}
+
+	withHost(t, hostFacts{})
+	rwTargetFile := filepath.Join(rwHost, "ok")
+	var writeOut bytes.Buffer
+	sbWrite, err := New(Spec{
+		Root:       unstagedTree,
+		Exec:       "/world",
+		Args:       []string{"write", "/sub/escape", rwTargetFile},
+		PathGrants: []PathGrant{{Path: rwHost, Access: ReadWrite}},
+		Stdout:     &writeOut,
+		Stderr:     &writeOut,
+	})
+	if err != nil {
+		t.Fatalf("New(unstaged write probe): %v", err)
+	}
+	if err := sbWrite.Start(context.Background()); err != nil {
+		t.Fatalf("Start(unstaged write probe): %v", err)
+	}
+	if es, err := sbWrite.Wait(); err != nil || es.Code != 0 {
+		t.Fatalf("Wait(unstaged write probe) = %+v, %v\n%s", es, err, writeOut.String())
+	}
+	wf := facts(writeOut.String())
+	if wf["/sub/escape"] != syscall.EROFS.Error() {
+		t.Fatalf("write /sub/escape = %q, want %q (output:\n%s)", wf["/sub/escape"], syscall.EROFS.Error(), writeOut.String())
+	}
+	if wf[rwTargetFile] != "ok" {
+		t.Fatalf("write %s = %q, want \"ok\" (output:\n%s)", rwTargetFile, wf[rwTargetFile], writeOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(subBacking, "escape")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("escape file unexpectedly created in submount backing dir: %v", err)
+	}
+	if got, err := os.ReadFile(rwTargetFile); err != nil || string(got) != "ok" {
+		t.Fatalf("ReadWrite grant file %s = %q, %v; want \"ok\"", rwTargetFile, got, err)
+	}
+
+	var statfsOut bytes.Buffer
+	sbStatfs, err := New(Spec{
+		Root:       unstagedTree,
+		Exec:       "/world",
+		Args:       []string{"statfs", "/", "/sub", rwHost},
+		PathGrants: []PathGrant{{Path: rwHost, Access: ReadWrite}},
+		Stdout:     &statfsOut,
+		Stderr:     &statfsOut,
+	})
+	if err != nil {
+		t.Fatalf("New(unstaged statfs probe): %v", err)
+	}
+	if err := sbStatfs.Start(context.Background()); err != nil {
+		t.Fatalf("Start(unstaged statfs probe): %v", err)
+	}
+	if es, err := sbStatfs.Wait(); err != nil || es.Code != 0 {
+		t.Fatalf("Wait(unstaged statfs probe) = %+v, %v\n%s", es, err, statfsOut.String())
+	}
+	sf := facts(statfsOut.String())
+	for _, roPath := range []string{"/", "/sub"} {
+		if sf[roPath] != "rdonly:true,nodev:true" {
+			t.Fatalf("statfs(%s) = %q, want \"rdonly:true,nodev:true\" (output:\n%s)", roPath, sf[roPath], statfsOut.String())
+		}
+	}
+	if !strings.HasPrefix(sf[rwHost], "rdonly:false,") {
+		t.Fatalf("statfs(%s) = %q, want rdonly:false (output:\n%s)", rwHost, sf[rwHost], statfsOut.String())
+	}
+	if err := os.WriteFile(filepath.Join(subBacking, "host-still-rw"), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("outer mount lost write access to subBacking: %v", err)
 	}
 }
 

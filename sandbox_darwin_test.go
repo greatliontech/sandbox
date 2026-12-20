@@ -522,29 +522,68 @@ func TestRunEndKillsRemnants(t *testing.T) {
 }
 
 // TestOSRowUnixSockets pins what a denied network leaves open: a
-// unix socket reached by path.
+// unix socket reached by path (creating the socket inode inside an
+// explicitly granted ReadWrite directory).
 func TestOSRowUnixSockets(t *testing.T) {
 	requireSeatbelt(t)
 	dir := must(filepath.EvalSymlinks(t.TempDir()))
 	spec, out := payload("unix", "SANDBOX_TEST_SOCK="+filepath.Join(dir, "s"))
+	spec.PathGrants = []PathGrant{{Path: dir, Access: ReadWrite}}
 	if _, st := run(t, spec); st.Code != 0 || facts(out.String())["unix"] != "<nil>" {
 		t.Fatalf("a unix socket under a denied network: exit %+v, unix=%q", st, facts(out.String())["unix"])
 	}
 }
 
-// TestOSRowRefusesReadOnlyGrantWithoutRoot pins the OS row's refusal:
-// without a Root its profile allows the whole world, where no rule
-// keeps a grant read-only past a renamed ancestor.
-func TestOSRowRefusesReadOnlyGrantWithoutRoot(t *testing.T) {
+// TestOSRowReadOnlyHostWithoutRoot pins write confinement on the OS row
+// when Root is empty: ungranted host paths are read-only, ReadOnly
+// PathGrants are accepted and write-denied, ReadWrite PathGrants and
+// RuntimeDir are writable, and /dev/null character I/O succeeds.
+func TestOSRowReadOnlyHostWithoutRoot(t *testing.T) {
 	requireSeatbelt(t)
-	spec, _ := payload("hello")
-	spec.PathGrants = []PathGrant{{Path: t.TempDir(), Access: ReadOnly}}
-	sb, err := New(spec)
-	if err != nil {
-		t.Fatal(err)
+	ungranted := must(filepath.EvalSymlinks(t.TempDir()))
+	ro := must(filepath.EvalSymlinks(t.TempDir()))
+	rw := must(filepath.EvalSymlinks(t.TempDir()))
+	rt := must(filepath.EvalSymlinks(t.TempDir()))
+	grants := []PathGrant{
+		{Path: ro, Access: ReadOnly},
+		{Path: rw, Access: ReadWrite},
 	}
-	if err := sb.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
-		t.Fatalf("Start = %v, want ErrUndeliverable", err)
+
+	checkWrite := func(target string, wantAllowed bool) {
+		t.Helper()
+		spec, out := payload("write", "SANDBOX_TEST_WRITE="+target)
+		spec.PathGrants = grants
+		spec.RuntimeDir = rt
+		sb, st := run(t, spec)
+		if st.Code != 0 || sb.Tier() != OS {
+			t.Fatalf("target %s: exit %+v, tier %v, out %q", target, st, sb.Tier(), out.String())
+		}
+		got := facts(out.String())["write"]
+		if wantAllowed {
+			if got != "<nil>" {
+				t.Fatalf("target %s: write = %q, want <nil>", target, got)
+			}
+			return
+		}
+		if !strings.Contains(got, "operation not permitted") {
+			t.Fatalf("target %s: write = %q, want operation not permitted", target, got)
+		}
+		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("target %s existed after denied write: %v", target, err)
+		}
+	}
+
+	checkWrite(filepath.Join(ungranted, "w"), false)
+	checkWrite(filepath.Join(ro, "w"), false)
+	checkWrite(filepath.Join(rw, "w"), true)
+	checkWrite(filepath.Join(rt, "w"), true)
+	checkWrite("/dev/null", true)
+
+	if _, err := os.Stat(filepath.Join(rw, "w")); err != nil {
+		t.Fatalf("ReadWrite grant write missing on host: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rt, "w")); err != nil {
+		t.Fatalf("RuntimeDir write missing on host: %v", err)
 	}
 }
 
@@ -917,13 +956,18 @@ func TestAutomountGrantRefused(t *testing.T) {
 	}
 	_, err = resolveWorld(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: point, Access: ReadWrite}}}, osRow())
 	if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "an automount not yet triggered") {
-		t.Fatalf("a grant of %s: %v, want refused as unjudged", point, err)
+		t.Fatalf("a grant of %s under Root: %v, want refused as unjudged", point, err)
+	}
+	_, err = resolveWorld(Spec{Exec: must(os.Executable()), PathGrants: []PathGrant{{Path: point, Access: ReadWrite}}}, osRow())
+	if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "an automount not yet triggered") {
+		t.Fatalf("a grant of %s without Root: %v, want refused as unjudged", point, err)
 	}
 }
 
 // TestSocketGrantResolves pins that a grant of a unix socket, an
 // entry no descriptor can be opened on, resolves to the kernel's
-// spelling of its directory with its own name.
+// spelling of its directory with its own name — both when named
+// directly and when reached through a symlink to the socket.
 func TestSocketGrantResolves(t *testing.T) {
 	tree := rootTree(t)
 	dir, err := os.MkdirTemp("/tmp", "sandbox-sock-")
@@ -943,12 +987,97 @@ func TestSocketGrantResolves(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tree, sock), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	want := must(filepath.EvalSymlinks(dir)) + "/agent.sock"
 	w, err := resolveWorld(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: sock, Access: ReadWrite}}}, osRow())
 	if err != nil {
 		t.Fatalf("a socket grant: %v", err)
 	}
-	if want := must(filepath.EvalSymlinks(dir)) + "/agent.sock"; len(w.binds) != 1 || w.binds[0].Target != want {
+	if len(w.binds) != 1 || w.binds[0].Target != want {
 		t.Fatalf("a socket grant's target: %+v, want %s", w.binds, want)
+	}
+
+	linkDir := t.TempDir()
+	sockLink := filepath.Join(linkDir, "via-link.sock")
+	if err := os.Symlink(sock, sockLink); err != nil {
+		t.Fatal(err)
+	}
+	wNoRoot, err := resolveWorld(Spec{Exec: must(os.Executable()), PathGrants: []PathGrant{{Path: sockLink, Access: ReadWrite}}}, osRow())
+	if err != nil {
+		t.Fatalf("a symlinked socket grant without Root: %v", err)
+	}
+	if len(wNoRoot.binds) != 1 || wNoRoot.binds[0].Target != want {
+		t.Fatalf("a symlinked socket grant's target without Root: %+v, want %s", wNoRoot.binds, want)
+	}
+	if err := os.MkdirAll(filepath.Join(tree, linkDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, sockLink), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wRootLink, err := resolveWorld(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: sockLink, Access: ReadWrite}}}, osRow())
+	if err != nil {
+		t.Fatalf("a symlinked socket grant under Root: %v", err)
+	}
+	if len(wRootLink.binds) != 1 || wRootLink.binds[0].Target != want {
+		t.Fatalf("a symlinked socket grant's target under Root: %+v, want %s", wRootLink.binds, want)
+	}
+}
+
+// TestOSRowReadOnlySubstrateOverlapRefused pins that on darwin OS any
+// ReadOnly grant overlapping a writable substrate character device
+// (/dev/null, a symlink to it, /dev, or /) is refused with
+// ErrUndeliverable so "a read-only grant is read-only throughout" holds
+// unconditionally, and Minimal skips OS-only kernelPath resolution.
+func TestOSRowReadOnlySubstrateOverlapRefused(t *testing.T) {
+	self := must(os.Executable())
+	linkToNull := filepath.Join(t.TempDir(), "null-link")
+	if err := os.Symlink("/dev/null", linkToNull); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/dev/null", linkToNull, "/dev", "/"} {
+		_, err := resolveWorld(Spec{
+			Exec:       self,
+			PathGrants: []PathGrant{{Path: p, Access: ReadOnly}},
+		}, osRow())
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "overlaps writable substrate device") {
+			t.Errorf("ReadOnly grant %s without Root: %v, want ErrUndeliverable naming writable substrate device", p, err)
+		}
+	}
+
+	tree := rootTree(t)
+	if err := os.MkdirAll(filepath.Join(tree, "dev"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "dev", "null"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/dev/null", "/dev"} {
+		_, err := resolveWorld(Spec{
+			Exec:       "/payload",
+			Root:       tree,
+			PathGrants: []PathGrant{{Path: p, Access: ReadOnly}},
+		}, osRow())
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "overlaps writable substrate device") {
+			t.Errorf("ReadOnly grant %s under Root: %v, want ErrUndeliverable naming writable substrate device", p, err)
+		}
+	}
+
+	disjointRO := must(filepath.EvalSymlinks(t.TempDir()))
+	if _, err := resolveWorld(Spec{
+		Exec:       self,
+		PathGrants: []PathGrant{{Path: disjointRO, Access: ReadOnly}},
+	}, osRow()); err != nil {
+		t.Fatalf("disjoint ReadOnly grant: %v", err)
+	}
+
+	minWorld, err := resolveWorld(Spec{
+		Exec:       self,
+		Network:    true,
+		Limits:     Limits{MaxFiles: 256},
+		PathGrants: []PathGrant{{Path: disjointRO, Access: ReadWrite}},
+	}, minimalRow())
+	if err != nil || len(minWorld.binds) != 0 {
+		t.Fatalf("Minimal resolveWorld = (%+v, %v), want nil binds without error", minWorld, err)
 	}
 }
 
@@ -1220,10 +1349,12 @@ func universal(t *testing.T, out string, slices ...string) {
 	}
 }
 
-// TestProfileRules pins the Root profile's text where a host's own
-// refusal would hide a rule's effect: the cores denial after the
-// substrate's import (the last matching rule winning), the
-// deny-by-default opening, and nothing re-admitting /cores.
+// TestProfileRules pins both the Root profile's text (the cores denial
+// after the substrate's import, the deny-by-default opening, and
+// nothing re-admitting /cores) and the Root-less profile's text
+// ((allow default) followed by (deny file-write*), standard /dev
+// character device allowances, and file-write* subpaths for ReadWrite
+// grants and RuntimeDir only).
 func TestProfileRules(t *testing.T) {
 	w := world{root: "/tree", binds: []bind{{Source: "/g", Target: "/g"}}, runtime: ""}
 	p, err := profile(Spec{Root: "/tree"}, w, "/self")
@@ -1246,5 +1377,38 @@ func TestProfileRules(t *testing.T) {
 		if strings.Contains(l, "/cores") || strings.Contains(l, `"/"`) {
 			t.Fatalf("a later rule reaches /cores: %q", l)
 		}
+	}
+
+	noRootWorld := world{
+		binds: []bind{
+			{Source: "/ro", Target: "/ro", ReadOnly: true},
+			{Source: "/rw", Target: "/rw", ReadOnly: false},
+			{Source: "/rt", Target: "/rt", ReadOnly: false},
+		},
+		runtime: "/rt",
+	}
+	noRootProf, err := profile(Spec{Network: false}, noRootWorld, "/self")
+	if err != nil {
+		t.Fatalf("rootless profile: %v", err)
+	}
+	wantLines := []string{
+		"(version 1)",
+		"(allow default)",
+		"(deny file-write*)",
+		`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper"))`,
+		`(allow file-write* (subpath "/rw"))`,
+		`(allow file-write* (subpath "/rt"))`,
+		"(deny network*)",
+		"(allow network* (local unix-socket) (remote unix-socket))",
+	}
+	gotLines := strings.Split(strings.TrimSpace(noRootProf), "\n")
+	if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
+		t.Fatalf("rootless profile =\n%s\nwant:\n%s", noRootProf, strings.Join(wantLines, "\n"))
+	}
+	if strings.Contains(noRootProf, `"/ro"`) {
+		t.Fatalf("rootless profile unexpectedly emitted ReadOnly grant rule: %q", noRootProf)
+	}
+	if _, err := profile(Spec{}, world{binds: []bind{{Source: "/bad\n", Target: "/bad\n", ReadOnly: true}}}, "/self"); err == nil || !strings.Contains(err.Error(), "holds a control character") {
+		t.Fatalf("rootless profile control-char error = %v, want control character refusal", err)
 	}
 }

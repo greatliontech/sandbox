@@ -92,21 +92,29 @@ func (m *mounts) origins(p string) ([]string, error) {
 // through the fcntl command cmd (F_GETPATH, F_GETPATH_NOFIRMLINK),
 // from a descriptor opened for no access at all (O_EVTONLY) and
 // without blocking (a FIFO opened for reading would wait for a
-// writer). An entry that cannot be opened at all — a unix socket —
-// is spelled as its directory is, with its own name as the
+// writer). An entry that cannot be opened at all — a unix socket,
+// directly or reached through a symlink — is canonicalized first and
+// then spelled as its directory is, with its own name as the
 // directory lists it.
 func fcntlPath(path string, cmd int) (string, error) {
 	fd, err := unix.Open(path, unix.O_EVTONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.EOPNOTSUPP) && path != "/" {
-		dir, err := fcntlPath(filepath.Dir(path), cmd)
-		if err != nil {
-			return "", err
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		cp, cerr := canonical(path)
+		if cerr != nil {
+			return "", cerr
 		}
-		name, err := listedName(filepath.Dir(path), filepath.Base(path))
-		if err != nil {
-			return "", err
+		path = cp
+		if path != "/" {
+			dir, err := fcntlPath(filepath.Dir(path), cmd)
+			if err != nil {
+				return "", err
+			}
+			name, err := listedName(filepath.Dir(path), filepath.Base(path))
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(dir, name), nil
 		}
-		return filepath.Join(dir, name), nil
 	}
 	if err != nil {
 		return "", err

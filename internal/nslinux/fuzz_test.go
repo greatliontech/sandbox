@@ -5,14 +5,18 @@ package nslinux
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func FuzzParseMountinfoAndCovers(f *testing.F) {
 	f.Add([]byte("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n23 22 0:20 / /proc rw,nosuid,nodev,noexec - proc proc rw\n24 22 8:1 /tmp/a\\040b /mnt/x\\011y rw - ext4 /dev/sda1 rw\n"), "/mnt/x\ty/sub")
+	f.Add([]byte("30 1 8:1 / / rw - ext4 /dev/sda1 rw\n31 30 0:40 /src\rcr\u00a0nbsp\u202fnnbsp /mnt/cr\rdir\u00a0nbsp\u202fnnbsp rw - fuse.my\\040fs src rw\n"), "/mnt/cr\rdir\u00a0nbsp\u202fnnbsp/leaf")
 	f.Add([]byte("1 2 0:1 / /a rw - tmpfs tmpfs rw\n2 1 0:1 / /a/b rw - tmpfs tmpfs rw\n"), "/a/b/c")
 	f.Add([]byte("10 10 0:1 / / rw - tmpfs tmpfs rw\n"), "/")
+	f.Add([]byte("0 0 0 0 0\n1 0 0 0 /"), "0")
+	f.Add([]byte("22 0 0 0 /\n0 22 0 0 00\n0 0 0 0 0"), "0")
 	f.Add([]byte("malformed\n1 2 3\n"), "/foo")
 	f.Fuzz(func(t *testing.T, data []byte, probePath string) {
 		if len(data) > 8<<10 || len(probePath) > 4<<10 {
@@ -27,22 +31,16 @@ func FuzzParseMountinfoAndCovers(f *testing.F) {
 		for _, r := range recs {
 			byPoint[r.Point] = r.ID
 		}
-		m := NewMounts(recs, func(p string) (int, error) {
+		mountID := func(p string) (int, error) {
 			if id, ok := byPoint[p]; ok {
 				return id, nil
 			}
 			return 0, ErrUnlisted
-		})
+		}
+		m := NewMounts(recs, mountID)
 		limit := min(len(recs), 64)
 		for _, r := range recs[:limit] {
 			_ = m.Covers(r, probePath)
-			sub := m.subtree(r.Point)
-			if len(sub) > len(recs) {
-				t.Fatalf("subtree(%q) returned %d entries > %d records", r.Point, len(sub), len(recs))
-			}
-			if len(sub) > 0 && sub[0] != r.Point {
-				t.Fatalf("subtree(%q)[0] = %q, want %q", r.Point, sub[0], r.Point)
-			}
 		}
 		visible, unread := m.Beneath(probePath)
 		for _, r := range visible {
@@ -55,8 +53,22 @@ func FuzzParseMountinfoAndCovers(f *testing.F) {
 				t.Fatalf("Beneath(%q) unread %q not beneath probePath", probePath, r.Point)
 			}
 		}
-		if sub := m.subtree(probePath); len(sub) > len(recs) || (len(sub) > 0 && sub[0] != probePath) {
-			t.Fatalf("subtree(%q) invalid result: len=%d recs=%d", probePath, len(sub), len(recs))
+		uid := func(string) (uint32, error) { return 65534, nil }
+		if got, err := hostReadOnlyMounts(data, nil, nil, mountID, uid, 0); err == nil {
+			if len(got) > len(recs) {
+				t.Fatalf("hostReadOnlyMounts returned %d entries > %d records", len(got), len(recs))
+			}
+			for _, mp := range got {
+				if isSubstratePath(mp) {
+					t.Fatalf("hostReadOnlyMounts included substrate path %q", mp)
+				}
+			}
+		}
+		if got, err := hostReadOnlyMounts(data, nil, []string{probePath}, mountID, uid, 0); err == nil {
+			clean := filepath.Clean(probePath)
+			if !slices.Contains(got, clean) {
+				t.Fatalf("hostReadOnlyMounts(readOnly=%q) succeeded without %q in %v", probePath, clean, got)
+			}
 		}
 	})
 }

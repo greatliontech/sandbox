@@ -13,6 +13,8 @@ import (
 
 func FuzzSBPLStringAndProfile(f *testing.F) {
 	f.Add("/tmp/root", "/tmp/grant", "/tmp/run", true, false)
+	f.Add("", "/tmp/grant", "/tmp/run", true, false)
+	f.Add("", "/tmp/grant", "", false, true)
 	f.Add(`/tmp/has"quote\slash`, "/tmp/g", "", false, true)
 	f.Add("/tmp/bad\nline", "/tmp/g", "", false, false)
 	f.Add("/tmp/\xffinvalid", "/tmp/g", "", false, false)
@@ -84,6 +86,37 @@ func FuzzSBPLStringAndProfile(f *testing.F) {
 		if root != "" {
 			if !strings.Contains(prof, "(deny default)\n") || !strings.Contains(prof, `(deny file-write* (subpath "/cores"))`) {
 				t.Fatalf("rooted profile missing deny default or /cores deny: %q", prof)
+			}
+		} else {
+			if !strings.Contains(prof, "(allow default)\n(deny file-write*)\n") {
+				t.Fatalf("rootless profile missing allow default + deny file-write*: %q", prof)
+			}
+			const wantDevs = `(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper"))` + "\n"
+			if !strings.Contains(prof, wantDevs) {
+				t.Fatalf("rootless profile missing standard device write rule: %q", prof)
+			}
+			gq, gErr := sbplString(grant)
+			if grant != rt {
+				if gErr != nil {
+					t.Fatalf("profile succeeded with invalid grant target %q: %v", grant, gErr)
+				}
+				wantGrantRule := "(allow file-write* (subpath " + gq + "))\n"
+				if ro && strings.Contains(prof, wantGrantRule) {
+					t.Fatalf("rootless profile allowed writes to ReadOnly grant %q: %q", grant, prof)
+				}
+				if !ro && !strings.Contains(prof, wantGrantRule) {
+					t.Fatalf("rootless profile missing write rule for ReadWrite grant %q: %q", grant, prof)
+				}
+			}
+			if rt != "" {
+				rtQ, rtErr := sbplString(rt)
+				if rtErr != nil {
+					t.Fatalf("profile succeeded with invalid runtime target %q: %v", rt, rtErr)
+				}
+				wantRTRule := "(allow file-write* (subpath " + rtQ + "))\n"
+				if !strings.Contains(prof, wantRTRule) {
+					t.Fatalf("rootless profile missing write rule for runtime dir %q: %q", rt, prof)
+				}
 			}
 		}
 	})

@@ -18,9 +18,11 @@ import (
 // ladder") this backend delivers on Linux. The Strong row is the
 // namespaced world with its hardening; the OS row, for a host that
 // refuses namespaces, is a Landlock allowlist over the world at its
-// host paths, the network denied by seccomp, no_new_privs, and
-// static entrypoints only; the Minimal row is bounds alone, in the
-// caller's own namespaces, graded for nothing else.
+// host paths (read-only except explicit ReadWrite grants, RuntimeDir,
+// and standard /dev pseudo-device I/O), the network denied by seccomp,
+// no_new_privs, and static entrypoints under a Root; the Minimal row is
+// bounds alone, in the caller's own namespaces, graded for nothing
+// else.
 type row struct {
 	tier Isolation
 }
@@ -36,15 +38,12 @@ func minimalRow() row { return row{tier: Minimal} }
 func (r row) groupKill() bool { return r.tier != Strong }
 
 // refuses names the intent in spec the row cannot deliver, if any.
-// The OS row has no namespaces: it presents no hostname, and without
-// a Root its allowlist is the caller's whole world, so a read-only
-// grant there has no rule that could make it so — Landlock allows,
-// never denies. The Minimal row's mechanism set is bounds alone: it
-// refuses every intent only a security boundary delivers — a Root,
-// which nothing would bound the world to; a hostname; a denied
-// network; a read-only grant — and a Spec stating no limits, which
-// would leave that row nothing to apply (docs/specs/sandbox.md, the
-// ladder: sandbox never bare-execs).
+// The OS row has no UTS namespace, so it presents no hostname. The
+// Minimal row's mechanism set is bounds alone: it refuses every intent
+// only a security boundary delivers — a Root, which nothing would bound
+// the world to; a hostname; a denied network; a read-only grant — and a
+// Spec stating no limits, which would leave that row nothing to apply
+// (docs/specs/sandbox.md, the ladder: sandbox never bare-execs).
 func (r row) refuses(spec Spec) error {
 	undeliverable := func(what string) error {
 		return fmt.Errorf("%w: the %s row %s", ErrUndeliverable, r.tier, what)
@@ -52,13 +51,6 @@ func (r row) refuses(spec Spec) error {
 	if r.tier == OS {
 		if spec.Hostname != "" {
 			return undeliverable("presents no hostname")
-		}
-		if spec.Root == "" {
-			for _, g := range spec.PathGrants {
-				if g.Access == ReadOnly {
-					return undeliverable(fmt.Sprintf("cannot make grant %s read-only without a Root: its allowlist is then the whole world", g.Path))
-				}
-			}
 		}
 		return nil
 	}

@@ -71,8 +71,34 @@ independent by design.
   implements — a caller deciding what to say about the refusal reads
   the row, never the message. A `MinTier` naming no tier is refused
   at construction.
-- **`Root` is world-restriction.** A stated `Root` bounds the process's
-  world: it may read exactly that tree, the granted paths, and the
+- **`Root` is world-restriction.** On every security-boundary row
+  (`Linux Strong`, `Linux OS`, `macOS OS`, `Windows OS`), filesystem
+  writes outside explicit `ReadWrite` `PathGrants`, `RuntimeDir`, and
+  character I/O to the platform's standard pseudo-devices (plus, on
+  Windows, the AppContainer's ephemeral per-run package directory
+  deleted at teardown) are always denied — whether `Root` is stated or
+  empty. Without a `Root`, on the Unix security-boundary rows (`Linux
+  Strong`, `Linux OS`, `macOS OS`), the host's readable filesystem view
+  remains readable and executable (dynamically linked executables and
+  host scripts load normally because paths are not chrooted) and
+  read-only throughout, all mounts included, while writes are bounded
+  strictly to `ReadWrite` `PathGrants`, `RuntimeDir`, and character I/O
+  to the platform's standard pseudo-devices (`/dev/null`, `/dev/zero`,
+  `/dev/full`, `/dev/random`, `/dev/urandom` on Linux; `/dev/null`,
+  `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/dtracehelper` on
+  darwin); on `Windows OS`, `AppContainer` grants read and execute only
+  to what the platform opens to `ALL APPLICATION PACKAGES` (the
+  system's own directory and services), the entrypoint's directory, and
+  stated `PathGrants`, with writes bounded to `ReadWrite` `PathGrants`
+  and `RuntimeDir` (plus the ephemeral per-run package directory).
+  `ReadOnly` `PathGrants` without a `Root` are accepted and enforced on
+  all four security-boundary rows (`Linux Strong`, `Linux OS`,
+  `macOS OS`, `Windows OS`), judged for non-overlap against other
+  grants and `RuntimeDir` by entry identity as under a `Root`. On
+  `Linux Strong` without a `Root`, the sandbox also mounts its isolated
+  read-only PID-namespace `/proc` and read-only minimal `/dev` over `/`
+  in its private mount namespace. A stated `Root` additionally bounds
+  what the process may read: it may read exactly that tree, the granted paths, and the
   platform's execution substrate — what every process on that
   platform necessarily reaches to run, as the platform's own
   baseline for a sandboxed process defines it: on Linux, on the
@@ -86,18 +112,26 @@ independent by design.
   with `EROFS`), staged over an in-memory `tmpfs` without writing
   to `Root` when `Root` lacks `/proc` or `/dev`, and on the `OS`
   row, read/write access to those five pseudo-devices while host
-  `/proc` remains denied — refusing as undeliverable a `Strong`-row
+  `/proc` remains denied under a `Root` (and read-only without one) —
+  refusing as undeliverable a `Strong`-row
   `Root` whose `/proc` or `/dev` entry is a symlink or
-  non-directory, a `Strong`-row entrypoint at or beneath `/proc` or
-  `/dev` or working directory beneath `/proc` or `/dev`, or (on
-  either Linux row) any grant or rendezvous directory targeting
-  `/proc`, `/dev`, or beneath either (or, on the `OS` row, whose
-  host entry overlaps any of the five substrate devices); on darwin
+  non-directory, a `Strong`-row entrypoint (with or without a `Root`)
+  at or beneath `/proc` or `/dev` or working directory beneath `/proc`
+  or `/dev`, (on either Linux row under a `Root`) a `Root` targeting
+  `/`, targeting or hopping through `/proc` or `/dev`, or whose host
+  entry (mounts beneath included) overlaps `/proc`, `/dev`, or any of
+  the five substrate devices, or (on either Linux row, with or without
+  a `Root`) any grant or rendezvous directory targeting or hopping
+  through `/proc`, `/dev`, or beneath either, or whose host entry
+  overlaps `/proc`, `/dev`, or any of the five substrate devices; on darwin
   what Apple's `system.sb` admits — dyld and the shared
   cache, reads under `/System`, `/usr/lib`, `/usr/share` and
   `/Library/Apple`, the timezone database, the passwd and services
   files, the basic devices, the kernel's sysctl facts, the system
-  logger's socket, a fixed set of mach services; on windows what the
+  logger's socket, a fixed set of mach services (refusing as
+  undeliverable on the darwin `OS` row, with or without a `Root`,
+  any `ReadOnly` grant whose host entry overlaps any of darwin's
+  writable substrate devices); on windows what the
   platform grants every package (the system's own directory and
   what else it opens to `ALL APPLICATION PACKAGES`, its services
   among them) — together, on
@@ -281,9 +315,9 @@ independent by design.
 
 | Platform + host condition | Mechanism set (applied whole) | Tier |
 |---|---|---|
-| linux, unprivileged user namespaces available | namespaces (user, mount, pid, uts, ipc; net unless granted), pivoted read-only root repeating locked mount flags, capability drop, seccomp holding for every syscall ABI the kernel exposes (a foreign-ABI call is killed, never let through unfiltered), `no_new_privs`, cgroup-or-rlimit bounds | `Strong` |
-| linux, user namespaces unavailable, Landlock available | Landlock filesystem allowlist over the world at its host paths (the caller's whole world where no `Root` is stated), seccomp network denial at the socket (Landlock ABI 4's TCP restrictions are supplementary, never the sole arm — UDP and raw sockets stay open without seccomp; an ABI that also multiplexes the socket calls through `socketcall` refuses that route whole, the local family reached by the direct calls), Landlock's IPC scoping where the kernel has it (ABI 6), `no_new_privs`, cgroup-or-rlimit bounds; static entrypoints only under a `Root` — an ELF the kernel loads whole, native, with no interpreter; a script, a dynamically linked executable, or a file the check cannot read is refused | `OS` |
-| darwin, Seatbelt available (`sandbox-exec` applies a profile) | Seatbelt profile: under a `Root`, nothing by default but the platform's execution substrate as Apple's own `system.sb` states it (dyld, the system libraries and frameworks, the services every process reaches, name resolution not among them) less the one place it lets a process create files (`/cores`), the tree read, mapped and executed at its host path so an entrypoint may load the tree's own libraries and execute a sibling of the tree, the calling binary read and executed (its second stage runs under the profile before the payload: an exposure of that binary's bytes and its execution to the payload), grants read, mapped and executed as on the Linux `OS` row and read-write ones written, the rendezvous directory read and written with unix sockets within it alone, the network by address where granted, the platform's name resolution with it (a unix socket elsewhere on the host is not the network); the entrypoint an executable Mach-O image for the machine — the machine being the one the calling binary runs for; an image for another machine the host could translate is refused all the same — whose dynamic linker, libraries and run paths are the substrate's or relative to the image and which sets no loader environment, a script or an image linked at an image-absolute path refused; a grant's two spellings of one directory (a firmlink's, a case variant's) judged one, by identity as everywhere; without a `Root`, the whole world with the network denied at the socket — the platform's mach services stay reachable, name resolution among them, as a row without namespaces leaves IPC — and a read-only grant refused, the profile over the whole world having no rule a renamed ancestor cannot carry a grant out of; the profile matching the kernel's own spelling of every path; rlimit bounds with the watchdog behind them | `OS` |
+| linux, unprivileged user namespaces available | namespaces (user, mount, pid, uts, ipc; net unless granted); under a `Root`, pivoted read-only `nodev` root repeating locked mount flags, and without a `Root`, private host mount tree remounted read-only and `nodev` throughout (repeating locked mount flags) except `ReadWrite` grants and the rendezvous directory, with the sandbox's isolated read-only PID-namespace `/proc` and minimal read-only `/dev` mounted in both modes; capability drop, seccomp holding for every syscall ABI the kernel exposes (a foreign-ABI call is killed, never let through unfiltered), `no_new_privs`, cgroup-or-rlimit bounds | `Strong` |
+| linux, user namespaces unavailable, Landlock available | Landlock filesystem allowlist over the world at its host paths (`Root` or `/` read and execute, the five standard `/dev` pseudo-devices read/write, `ReadOnly` grants read and execute, and `ReadWrite` grants and the rendezvous directory read-write), seccomp network denial at the socket (Landlock ABI 4's TCP restrictions are supplementary, never the sole arm — UDP and raw sockets stay open without seccomp; an ABI that also multiplexes the socket calls through `socketcall` refuses that route whole, the local family reached by the direct calls), Landlock's IPC scoping where the kernel has it (ABI 6), `no_new_privs`, cgroup-or-rlimit bounds; static entrypoints only under a `Root` — an ELF the kernel loads whole, native, with no interpreter; under a `Root`, a script, a dynamically linked executable, or a file the check cannot read is refused, while without a `Root` dynamic executables and host scripts load normally | `OS` |
+| darwin, Seatbelt available (`sandbox-exec` applies a profile) | Seatbelt profile: under a `Root`, nothing by default but the platform's execution substrate as Apple's own `system.sb` states it (dyld, the system libraries and frameworks, the services every process reaches, name resolution not among them) less the one place it lets a process create files (`/cores`), the tree read, mapped and executed at its host path so an entrypoint may load the tree's own libraries and execute a sibling of the tree, the calling binary read and executed (its second stage runs under the profile before the payload: an exposure of that binary's bytes and its execution to the payload), grants read, mapped and executed as on the Linux `OS` row and read-write ones written, the rendezvous directory read and written with unix sockets within it alone, the network by address where granted, the platform's name resolution with it (a unix socket elsewhere on the host is not the network); the entrypoint an executable Mach-O image for the machine — the machine being the one the calling binary runs for; an image for another machine the host could translate is refused all the same — whose dynamic linker, libraries and run paths are the substrate's or relative to the image and which sets no loader environment, a script or an image linked at an image-absolute path refused; a grant's two spellings of one directory (a firmlink's, a case variant's) judged one, by identity as everywhere; without a `Root`, the host's readable view allowed with `file-write*` denied everywhere except `file-write-data` on `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/dtracehelper`, and `file-write*` on `ReadWrite` grants and the rendezvous directory (`ReadOnly` grants accepted and kept read-only, no ancestor being writable to rename, and refused if overlapping any writable substrate device), and when the network is not granted, network denied at the socket while unix sockets and the platform's mach services (name resolution among them) stay reachable as a row without namespaces leaves IPC (creating a new unix socket file still requiring a writable directory); the profile matching the kernel's own spelling of every path; rlimit bounds with the watchdog behind them | `OS` |
 | windows, an AppContainer available (the platform makes a profile for the user) | an AppContainer of the run's own: a package identity the payload's process carries, which reaches nothing the platform does not grant every package (the system's own files and services) or the run's grants do not name — the entrypoint's own directory read and executed (the platform loads a program's libraries from beside it), each grant read and executed and read-write ones written, the rendezvous directory read and written, each carrying an entry for the run's identity in its security descriptor for the run's duration — the one platform where presenting the world writes the entries' descriptors, which the sandbox serializes across processes in the session (recovering cleanly from an abandoned holder if a peer process dies mid-update); an entry the caller may not write to is an undeliverable grant, unless the platform already grants every package what the entry would (its own directories, the system's) — a read-write grant's entry carrying the data's writing and the entries' making, renaming and deleting, never the permissions or the owner; the run's identity drawn at random and never reused, so what a crashed run left behind serves no later one; the package's own directory, which the platform gives every package to write and deletes with the profile, the payload's temporary directory redirected into it; the network withheld unless granted, when the internet and the private network open as client and server — never an address of the host's own, loopback or interface, which the platform keeps from every package short of an administrator's exemption; the launch demanding `LOCALAPPDATA` and the platform's own libraries resolving their paths from `SystemRoot`, both carried from the host where the stated environment lacks them, the launch adding the temporary directory's two variables redirected into the package's directory; under a `Root`, the tree read and executed at its host path, its entries' descriptors carrying the run's identity as a grant's do (a tree whose descriptors the caller cannot write is undeliverable unless the platform grants every package what the tree's grant would; its contents never written), the entrypoint and the working directory, paths in the tree, resolved as the platform resolves any — a link in the tree followed on the host, one leading out of the tree refused — and grants and the rendezvous directory at their host paths with no entry in the tree; the entrypoint, under a `Root` or not, a PE executable image, a library, a script or a file of another format refused before anything runs; the tree, each granted entry and every entry beneath them held, by the platform's own access check for the run's identity, to allowing what the grant carries (an entry's deleting, by its directory) — one that does not (a protected descriptor, which inherits nothing; a denying entry the run's user or one of its groups matches (everyone among them), the granted one's own ahead of the entry written for the run — the platform heeds no denial naming every package for a package's identity; a narrowed inheritance) is an undeliverable grant, and a directory the caller cannot list is unjudged, a refusal — a link or junction beneath leading where its target's own descriptor allows, the grant not reaching through it; no hostname, no open-file bound; Job Object bounds, every process of the run born into the Job and ended with its last handle | `OS` |
 | any platform where no security boundary is available but resource bounds are | resource bounds (rlimits, a Job Object, darwin's watchdog) | `Minimal` |
 | anything else | refused (`ErrUnsupported`) | — |

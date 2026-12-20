@@ -23,6 +23,14 @@ for this repository. Include:
   `Minimal` (which provides resource bounds only and **no security boundary**).
   Callers requiring isolation must set `Spec.MinTier` to `sandbox.OS` or
   `sandbox.Strong`.
+- **Write confinement vs. read isolation:** On every security-boundary tier
+  (`Strong` and `OS`), filesystem writes outside explicit `ReadWrite`
+  `PathGrants`, `RuntimeDir`, and standard pseudo-device I/O (plus the
+  AppContainer's ephemeral per-run package directory on Windows) are always
+  denied, even when `Spec.Root` is empty. When `Spec.Root` is empty on Linux
+  `Strong`, Linux `OS`, and macOS `OS`, host files remain readable and
+  executable (read-only throughout); callers requiring read confidentiality
+  from host paths must also provide `Spec.Root`.
 - **Re-exec `init()` rule (Linux and macOS):** `Start` and `Reach` re-exec the
   calling binary with an internal marker environment variable so `sandbox`'s
   `init()` can apply isolation before execing the payload. Consumer `init()`

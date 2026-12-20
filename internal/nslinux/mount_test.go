@@ -5,6 +5,7 @@ package nslinux
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -25,10 +26,11 @@ func TestLockedFlagsMapsEachLockableAttribute(t *testing.T) {
 		{"noatime", unix.ST_NOATIME, unix.MS_NOATIME},
 		{"nodiratime", unix.ST_NODIRATIME, unix.MS_NODIRATIME},
 		{"relatime", unix.ST_RELATIME, unix.MS_RELATIME},
+		{"nosymfollow", stNosymfollow, unix.MS_NOSYMFOLLOW},
 		{
 			"all combined",
-			unix.ST_NOSUID | unix.ST_NODEV | unix.ST_NOEXEC | unix.ST_NOATIME | unix.ST_NODIRATIME | unix.ST_RELATIME,
-			unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC | unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME,
+			unix.ST_NOSUID | unix.ST_NODEV | unix.ST_NOEXEC | unix.ST_NOATIME | unix.ST_NODIRATIME | unix.ST_RELATIME | stNosymfollow,
+			unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC | unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME | unix.MS_NOSYMFOLLOW,
 		},
 		// Read-only is not a locked *attribute* — the remount sets
 		// MS_RDONLY itself — and statfs exposes no strictatime bit,
@@ -76,33 +78,64 @@ func idsByPoint(recs []Mount, unreadable ...string) func(string) (int, error) {
 	}
 }
 
-// mountSubtree lists the mount at path and its descendants by parent
-// id, shallowest first, decoding mountinfo's octal escapes; mounts
-// an earlier bind at the same path is covered by, and mounts beside
-// the subtree, are left out.
-func TestMountSubtree(t *testing.T) {
+// hostReadOnlyMounts lists "/" and its reachable non-substrate
+// descendants by parent id, shallowest first, decoding mountinfo's
+// octal escapes; mounts covered by a later bind at the same path are
+// left out, and readOnlyTargets must name active mount points.
+func TestHostReadOnlyMountsSubtreeOrderAndEscapes(t *testing.T) {
 	info := []byte(strings.Join([]string{
-		"22 1 0:21 / /proc rw - proc proc rw",
-		"40 1 0:30 / /dev rw - devtmpfs devtmpfs rw",
-		"41 40 0:31 / /dev/shm rw - tmpfs tmpfs rw",
-		"43 1 0:33 / /devices rw - tmpfs tmpfs rw",
-		"50 40 0:30 / /dev rw - devtmpfs devtmpfs rw",
-		"51 50 0:32 / /dev/pts rw - devpts devpts rw",
-		"52 50 0:34 / /dev/with\\040space rw - tmpfs tmpfs rw",
-		"53 52 0:35 / /dev/with\\040space/deep rw - tmpfs tmpfs rw",
+		"10 1 8:1 / / rw - ext4 /dev/sda1 rw",
+		"22 10 0:21 / /proc rw - proc proc rw",
+		"40 10 0:30 / /mnt rw - tmpfs tmpfs rw",
+		"41 40 0:31 / /mnt/old rw - tmpfs tmpfs rw",
+		"43 10 0:33 / /other rw - tmpfs tmpfs rw",
+		"50 40 0:30 / /mnt rw - tmpfs tmpfs rw",
+		"51 50 0:32 / /mnt/pts rw - tmpfs tmpfs rw",
+		"52 50 0:34 / /mnt/with\\040space rw - tmpfs tmpfs rw",
+		"53 52 0:35 / /mnt/with\\040space/deep rw - tmpfs tmpfs rw",
+		"54 50 0:36 /root\r\u00a0\u202fdir /mnt/cr\rmp\u00a0nbsp\u202fnnbsp rw - tmpfs tmpfs rw",
 	}, "\n"))
 	recs := ParseMountinfo(info)
-	if recs[0].Type != "proc" || recs[6].Type != "tmpfs" {
-		t.Fatalf("types = %q, %q; want proc and tmpfs", recs[0].Type, recs[6].Type)
+	if recs[1].Type != "proc" || recs[7].Type != "tmpfs" {
+		t.Fatalf("types = %q, %q; want proc and tmpfs", recs[1].Type, recs[7].Type)
 	}
-	ids := idsByPoint(recs)
-	got := mountSubtree(info, "/dev/", ids)
-	want := []string{"/dev", "/dev/pts", "/dev/with space", "/dev/with space/deep"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("mountSubtree = %v, want %v", got, want)
+	ids := func(p string) (int, error) {
+		// Mount 50 stacked over 40 hides 40's child /mnt/old (41).
+		if p == "/mnt/old" {
+			return 50, nil
+		}
+		return idsByPoint(recs)(p)
 	}
-	if got := mountSubtree(info, "/nowhere", ids); len(got) != 0 {
-		t.Fatalf("mountSubtree(/nowhere) = %v", got)
+	uid := func(string) (uint32, error) { return 65534, nil }
+	got, err := hostReadOnlyMounts(info, nil, []string{"/mnt/"}, ids, uid, 0)
+	if err != nil {
+		t.Fatalf("hostReadOnlyMounts: %v", err)
+	}
+	want := []string{"/", "/other", "/mnt", "/mnt/pts", "/mnt/with space", "/mnt/cr\rmp\u00a0nbsp\u202fnnbsp", "/mnt/with space/deep"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("hostReadOnlyMounts = %q, want %q", got, want)
+	}
+	if _, err := hostReadOnlyMounts(info, nil, []string{"/nowhere"}, ids, uid, 0); err == nil || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("hostReadOnlyMounts(/nowhere) = %v, want unlisted refusal", err)
+	}
+}
+
+func TestParseMountinfoPreservesNonSpaceTabWhitespaceAndEscapedType(t *testing.T) {
+	info := []byte(strings.Join([]string{
+		"10 1 8:1 / / rw - ext4 /dev/sda1 rw",
+		"11 10 8:1 /src\rcr /mnt/with\rcr rw,relatime shared:1 - fuse.my\\040fs\\011type src rw",
+		"12 10 8:1 /src\u00a0nbsp /mnt/with\u00a0nbsp rw - tmpfs tmpfs rw",
+		"13 10 8:1 /src\u202fnnbsp /mnt/with\u202fnnbsp\vvt\fff rw - tmpfs tmpfs rw",
+	}, "\n"))
+	got := ParseMountinfo(info)
+	want := []Mount{
+		{ID: 10, Parent: 1, Dev: "8:1", Root: "/", Point: "/", Type: "ext4"},
+		{ID: 11, Parent: 10, Dev: "8:1", Root: "/src\rcr", Point: "/mnt/with\rcr", Type: "fuse.my fs\ttype"},
+		{ID: 12, Parent: 10, Dev: "8:1", Root: "/src\u00a0nbsp", Point: "/mnt/with\u00a0nbsp", Type: "tmpfs"},
+		{ID: 13, Parent: 10, Dev: "8:1", Root: "/src\u202fnnbsp", Point: "/mnt/with\u202fnnbsp\vvt\fff", Type: "tmpfs"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ParseMountinfo = %#v, want %#v", got, want)
 	}
 }
 
@@ -197,45 +230,359 @@ func TestMountsByKernelWord(t *testing.T) {
 	}
 }
 
-// A listing with no mount at path refuses instead of covering nothing.
-func TestReadOnlySubtreeRefusesUnlistedPath(t *testing.T) {
-	info := []byte("40 1 0:30 / /dev rw - devtmpfs devtmpfs rw\n")
-	ids := idsByPoint(ParseMountinfo(info))
-	if got, err := readOnlySubtree(info, "/dev", ids); err != nil || len(got) != 1 {
-		t.Fatalf("readOnlySubtree(/dev) = %v, %v", got, err)
-	}
-	if _, err := readOnlySubtree(info, "/link-to-dev", ids); err == nil || !strings.Contains(err.Error(), "not listed") {
-		t.Fatalf("readOnlySubtree(unlisted) = %v, want the refusal", err)
-	}
-}
-
-func TestMountSubtreeCyclicParentTerminates(t *testing.T) {
+func TestHostReadOnlyMountsCyclicParentTerminates(t *testing.T) {
 	// Self-parented root and mutual parent cycles must terminate without looping.
+	uid := func(string) (uint32, error) { return 65534, nil }
 	for _, tc := range []struct {
 		name string
 		info string
-		path string
 		want []string
 	}{
 		{
 			name: "self-parented root",
 			info: "10 10 0:1 / / rw - tmpfs tmpfs rw\n11 10 0:2 / /sub rw - tmpfs tmpfs rw\n",
-			path: "/",
 			want: []string{"/", "/sub"},
 		},
 		{
 			name: "two-node cycle",
-			info: "1 2 0:1 / /a rw - tmpfs tmpfs rw\n2 1 0:1 / /a/b rw - tmpfs tmpfs rw\n",
-			path: "/a",
-			want: []string{"/a", "/a/b"},
+			info: "1 2 0:1 / / rw - tmpfs tmpfs rw\n2 1 0:1 / /sub rw - tmpfs tmpfs rw\n",
+			want: []string{"/", "/sub"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recs := ParseMountinfo([]byte(tc.info))
-			got := mountSubtree([]byte(tc.info), tc.path, idsByPoint(recs))
+			got, err := hostReadOnlyMounts([]byte(tc.info), nil, []string{"/sub"}, idsByPoint(recs), uid, 0)
+			if err != nil {
+				t.Fatalf("hostReadOnlyMounts unexpected err: %v", err)
+			}
 			if !slices.Equal(got, tc.want) {
-				t.Fatalf("mountSubtree(%q) = %v, want %v", tc.path, got, tc.want)
+				t.Fatalf("hostReadOnlyMounts = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHostReadOnlyMounts(t *testing.T) {
+	baseInfo := strings.Join([]string{
+		"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+		"40 41 0:9 / /dev rw - devtmpfs devtmpfs rw",
+		"42 40 0:27 / /dev/shm rw - tmpfs tmpfs rw",
+		"52 41 0:25 / /proc rw - proc proc rw",
+		"2 52 0:3 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw",
+		"46 41 0:26 / /sys rw - sysfs sysfs rw",
+		"48 46 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw",
+		"53 41 0:29 / /run rw - tmpfs tmpfs rw",
+		"55 53 0:52 / /run/credentials/secret rw - tmpfs none ro",
+		"56 53 0:53 / /run/user/1000 rw - tmpfs tmpfs rw",
+		"60 41 0:60 / /efi rw - autofs systemd-1 rw",
+		"61 41 0:61 / /boot rw - autofs systemd-1 rw",
+		"62 61 259:1 / /boot rw - vfat /dev/nvme0n1p1 rw",
+		"64 41 0:56 / /tmp rw - tmpfs tmpfs rw",
+		"65 64 0:57 / /tmp/rw/sub rw - tmpfs tmpfs rw",
+		"66 64 0:58 / /tmp/ro rw - tmpfs tmpfs rw",
+		"67 66 0:59 / /tmp/ro/sub rw - tmpfs tmpfs rw",
+		"68 66 0:62 / /tmp/ro/barred/mnt rw - tmpfs tmpfs rw",
+		"70 64 0:56 /rw /tmp/rw rw - tmpfs tmpfs rw",
+		"71 70 0:57 / /tmp/rw/sub rw - tmpfs tmpfs rw",
+		"80 41 0:80 / /vanished rw - tmpfs tmpfs rw",
+	}, "\n")
+
+	activeIDs := map[string]int{
+		"/":              41,
+		"/dev":           40,
+		"/dev/shm":       42,
+		"/proc":          52,
+		"/sys":           46,
+		"/sys/fs/cgroup": 48,
+		"/run":           53,
+		"/run/user/1000": 56,
+		"/efi":           60,
+		"/boot":          62, // vfat 62 covers autofs 61
+		"/tmp":           64,
+		"/tmp/ro":        66,
+		"/tmp/ro/sub":    67,
+		"/tmp/rw":        70,
+		"/tmp/rw/sub":    71, // cloned submount 71 covers pre-bind 65
+	}
+
+	cases := []struct {
+		name      string
+		info      string
+		writable  []string
+		readOnly  []string
+		mountID   func(string) (int, error)
+		statUID   func(string) (uint32, error)
+		euid      int
+		want      []string
+		wantError string
+	}{
+		{
+			name:     "keeps writable subtree, verifies readOnly target and submounts, skips proc/dev/autofs/covered/vanished/other-user EACCES",
+			info:     baseInfo,
+			writable: []string{"/tmp/rw"},
+			readOnly: []string{"/tmp/ro"},
+			mountID: func(p string) (int, error) {
+				if p == "/vanished" {
+					return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ENOENT}
+				}
+				if p == "/run/credentials/secret" || p == "/tmp/ro/barred/mnt" {
+					return 0, &os.PathError{Op: "statx", Path: p, Err: unix.EACCES}
+				}
+				if id, ok := activeIDs[p]; ok {
+					return id, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ENOENT}
+			},
+			statUID: func(p string) (uint32, error) {
+				if p == "/run/credentials/secret" || p == "/tmp/ro/barred/mnt" {
+					return 0, &os.PathError{Op: "stat", Path: p, Err: unix.EACCES}
+				}
+				// Host root directories appear as overflowuid (65534) inside the userns (euid 0).
+				return 65534, nil
+			},
+			euid: 0,
+			want: []string{"/", "/sys", "/run", "/tmp", "/sys/fs/cgroup", "/run/user/1000", "/boot", "/tmp/ro", "/tmp/ro/sub"},
+		},
+		{
+			name: "caller-owned EACCES fails closed",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"90 41 0:90 / /tmp/owned-closed/sub rw - tmpfs tmpfs rw",
+			}, "\n"),
+			mountID: func(p string) (int, error) {
+				if p == "/" {
+					return 41, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.EACCES}
+			},
+			statUID: func(p string) (uint32, error) {
+				switch p {
+				case "/", "/tmp":
+					return 65534, nil
+				case "/tmp/owned-closed":
+					return 0, nil // owned by caller (euid 0 in userns)
+				default:
+					return 0, &os.PathError{Op: "lstat", Path: p, Err: unix.EACCES}
+				}
+			},
+			euid:      0,
+			wantError: "/tmp/owned-closed/sub",
+		},
+		{
+			name: "ENOTDIR mountpoint skipped",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"91 41 0:91 / /tmp/notdir/sub rw - tmpfs tmpfs rw",
+			}, "\n"),
+			mountID: func(p string) (int, error) {
+				if p == "/" {
+					return 41, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ENOTDIR}
+			},
+			statUID: func(string) (uint32, error) { return 0, nil },
+			euid:    0,
+			want:    []string{"/"},
+		},
+		{
+			name: "ELOOP mountpoint skipped",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"93 41 0:93 / /tmp/loop/sub rw - tmpfs tmpfs rw",
+			}, "\n"),
+			mountID: func(p string) (int, error) {
+				if p == "/" {
+					return 41, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ELOOP}
+			},
+			statUID: func(string) (uint32, error) { return 0, nil },
+			euid:    0,
+			want:    []string{"/"},
+		},
+		{
+			name: "ENAMETOOLONG mountpoint skipped",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"94 41 0:94 / /tmp/long/sub rw - tmpfs tmpfs rw",
+			}, "\n"),
+			mountID: func(p string) (int, error) {
+				if p == "/" {
+					return 41, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ENAMETOOLONG}
+			},
+			statUID: func(string) (uint32, error) { return 0, nil },
+			euid:    0,
+			want:    []string{"/"},
+		},
+		{
+			name: "ENAMETOOLONG during permission walk skipped",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"98 41 0:98 / /tmp/long-walk/sub rw - tmpfs tmpfs rw",
+			}, "\n"),
+			mountID: func(p string) (int, error) {
+				if p == "/" {
+					return 41, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.EACCES}
+			},
+			statUID: func(p string) (uint32, error) {
+				switch p {
+				case "/", "/tmp":
+					return 0, nil
+				default:
+					return 0, &os.PathError{Op: "stat", Path: p, Err: unix.ENAMETOOLONG}
+				}
+			},
+			euid: 0,
+			want: []string{"/"},
+		},
+		{
+			name:      "unlisted writable bind fails closed",
+			info:      "41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw\n",
+			writable:  []string{"/tmp/unlisted"},
+			mountID:   func(string) (int, error) { return 41, nil },
+			statUID:   func(string) (uint32, error) { return 65534, nil },
+			euid:      0,
+			wantError: "writable bind /tmp/unlisted is not listed at that path",
+		},
+		{
+			name:      "unlisted or symlinked read-only bind fails closed",
+			info:      "41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw\n66 41 0:58 / /tmp/ro rw - tmpfs tmpfs rw\n",
+			readOnly:  []string{"/tmp/link-to-ro"},
+			mountID:   func(p string) (int, error) { return 41, nil },
+			statUID:   func(string) (uint32, error) { return 65534, nil },
+			euid:      0,
+			wantError: "read-only /tmp/link-to-ro: the bind is not listed at that path (active mount /)",
+		},
+		{
+			name:     "read-only bind lookup error fails closed",
+			info:     "41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw\n",
+			readOnly: []string{"/tmp/missing-ro"},
+			mountID: func(p string) (int, error) {
+				if p == "/" {
+					return 41, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ENOENT}
+			},
+			statUID:   func(string) (uint32, error) { return 65534, nil },
+			euid:      0,
+			wantError: "read-only /tmp/missing-ro:",
+		},
+		{
+			name: "read-only bind overlapping writable subtree fails closed",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"70 41 0:56 / /tmp/rw rw - tmpfs tmpfs rw",
+				"71 70 0:57 / /tmp/rw/sub rw - tmpfs tmpfs rw",
+			}, "\n"),
+			writable: []string{"/tmp/rw"},
+			readOnly: []string{"/tmp/rw/sub"},
+			mountID: func(p string) (int, error) {
+				switch p {
+				case "/":
+					return 41, nil
+				case "/tmp/rw":
+					return 70, nil
+				case "/tmp/rw/sub":
+					return 71, nil
+				default:
+					return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ENOENT}
+				}
+			},
+			statUID:   func(string) (uint32, error) { return 65534, nil },
+			euid:      0,
+			wantError: "read-only /tmp/rw/sub: overlaps writable bind",
+		},
+		{
+			name: "unexpected mount lookup error fails closed",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"92 41 0:92 / /mnt/ioerr rw - tmpfs tmpfs rw",
+			}, "\n"),
+			mountID: func(p string) (int, error) {
+				if p == "/" {
+					return 41, nil
+				}
+				return 0, &os.PathError{Op: "statx", Path: p, Err: unix.EIO}
+			},
+			statUID:   func(string) (uint32, error) { return 65534, nil },
+			euid:      0,
+			wantError: "/mnt/ioerr",
+		},
+		{
+			name: "CR, NBSP, and NNBSP in Root and Point are included intact",
+			info: strings.Join([]string{
+				"41 1 0:35 / / rw - btrfs /dev/nvme0n1p3 rw",
+				"95 41 0:95 /root\rcr /mnt/cr\rdir rw - tmpfs tmpfs rw",
+				"96 41 0:96 /root\u00a0nbsp /mnt/nbsp\u00a0dir rw - tmpfs tmpfs rw",
+				"97 96 0:97 /root\u202fnnbsp /mnt/nbsp\u00a0dir/nnbsp\u202fsub rw - fuse.sub\\040fs src rw",
+			}, "\n"),
+			mountID: func(p string) (int, error) {
+				switch p {
+				case "/":
+					return 41, nil
+				case "/mnt/cr\rdir":
+					return 95, nil
+				case "/mnt/nbsp\u00a0dir":
+					return 96, nil
+				case "/mnt/nbsp\u00a0dir/nnbsp\u202fsub":
+					return 97, nil
+				default:
+					return 0, &os.PathError{Op: "statx", Path: p, Err: unix.ENOENT}
+				}
+			},
+			statUID: func(string) (uint32, error) { return 65534, nil },
+			euid:    0,
+			want: []string{
+				"/",
+				"/mnt/cr\rdir",
+				"/mnt/nbsp\u00a0dir",
+				"/mnt/nbsp\u00a0dir/nnbsp\u202fsub",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := hostReadOnlyMounts([]byte(tc.info), tc.writable, tc.readOnly, tc.mountID, tc.statUID, tc.euid)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("hostReadOnlyMounts err = %v, want error containing %q (got=%v)", err, tc.wantError, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("hostReadOnlyMounts unexpected error: %v", err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("hostReadOnlyMounts = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStatUIDFollowsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validLink := filepath.Join(dir, "valid-link")
+	if err := os.Symlink(target, validLink); err != nil {
+		t.Fatal(err)
+	}
+	uid, err := statUID(validLink)
+	if err != nil || int(uid) != os.Geteuid() {
+		t.Fatalf("statUID(validLink) = %d, %v; want %d, nil", uid, err, os.Geteuid())
+	}
+	danglingLink := filepath.Join(dir, "dangling-link")
+	if err := os.Symlink(filepath.Join(dir, "missing"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := statUID(danglingLink); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("statUID(danglingLink) = %v, want ENOENT (confirming unix.Stat rather than unix.Lstat)", err)
 	}
 }

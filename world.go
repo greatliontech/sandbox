@@ -14,13 +14,22 @@ import (
 	"syscall"
 )
 
-// bind is one path exposed into the world: the host source, the
-// canonical target it lands on (inside the tree under a Root, the
-// canonical host path otherwise), and whether it is read-only.
+// bind is one path exposed into the world: the stated host source, its
+// resolved canonical host path, the canonical target it lands on
+// (inside the tree under a Root, the canonical host path otherwise),
+// and whether it is read-only.
 type bind struct {
 	Source   string `json:"source"`
+	Host     string `json:"host,omitempty"`
 	Target   string `json:"target"`
 	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+func (b bind) hostSource() string {
+	if b.Host != "" {
+		return b.Host
+	}
+	return b.Source
 }
 
 // treeWorld is the platform-neutral resolution of a spec's world: the
@@ -42,6 +51,11 @@ type treeWorld struct {
 	hostWorkDir string
 	// runtime indexes the rendezvous directory's bind, -1 where none.
 	runtime int
+	// mounts and sources retain the mount snapshot and resolved host
+	// entries (parallel to binds) computed by resolveTree so platform
+	// substrate-device checks reuse one mount reading and judgement.
+	mounts  *mounts
+	sources []named
 }
 
 // hostNameMax is the longest hostname a row presents: the Linux
@@ -310,8 +324,148 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 			}
 		}
 	}
+	sources := make([]named, len(placements))
+	for i, a := range placements {
+		what := "grant"
+		if i == t.runtime {
+			what = "runtime dir"
+		}
+		if len(a.source.unread) > 0 {
+			return undeliverable("%s %s: its spelling %s, so what it names is not judged", what, a.bind.Source, a.source.unread[0])
+		}
+		if len(a.target.unread) > 0 {
+			return undeliverable("%s %s: its spelling %s, so what it names in the tree is not judged", what, a.bind.Source, a.target.unread[0])
+		}
+		sources[i] = a.source
+	}
 	t.binds = binds
+	t.mounts = m
+	t.sources = sources
 	return t, nil
+}
+
+type subDev struct {
+	path   string
+	ent    entry
+	unread []string
+}
+
+func resolveSubstrateDevices(m *mounts, devices []string, ignoreMissing bool) ([]subDev, *mounts, error) {
+	type devCanon struct {
+		stated string
+		canon  string
+	}
+	devPaths := make([]devCanon, 0, len(devices))
+	for _, p := range devices {
+		cp, err := canonical(p)
+		if err != nil {
+			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, nil, fmt.Errorf("%w: substrate device %s: %v", ErrUndeliverable, p, err)
+		}
+		devPaths = append(devPaths, devCanon{stated: p, canon: cp})
+	}
+	if len(devPaths) == 0 {
+		return nil, m, nil
+	}
+	if m == nil {
+		var err error
+		if m, err = readMounts(); err != nil {
+			return nil, nil, fmt.Errorf("%w: the host's mounts: %v", ErrUndeliverable, err)
+		}
+	}
+	devs := make([]subDev, 0, len(devPaths))
+	for _, d := range devPaths {
+		e, devUnread, err := hostEntry(m, d.canon, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: substrate device %s: %v", ErrUndeliverable, d.stated, err)
+		}
+		devs = append(devs, subDev{path: d.stated, ent: e, unread: devUnread})
+	}
+	return devs, m, nil
+}
+
+// checkSubstrateRoot verifies that t.root (mounts beneath included)
+// does not overlap any substrate entry in devices by host-entry
+// identity or mount-origin lineage.
+func (t treeWorld) checkSubstrateRoot(specRoot, substrate string, devices []string) error {
+	if t.root == "" {
+		return nil
+	}
+	devs, m, err := resolveSubstrateDevices(t.mounts, devices, false)
+	if err != nil || len(devs) == 0 {
+		return err
+	}
+	rootEnt, rootUnread, err := hostEntry(m, t.root, true)
+	if err != nil {
+		return fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
+	}
+	for _, d := range devs {
+		if rel, via := rootEnt.judge(d.ent); rel != apart {
+			return fmt.Errorf("%w: root %s overlaps %s %s%s", ErrUndeliverable, specRoot, substrate, d.path, via)
+		}
+		if len(d.unread) > 0 {
+			return fmt.Errorf("%w: substrate device %s: its spelling %s, so root %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], specRoot)
+		}
+	}
+	if len(rootUnread) > 0 {
+		return fmt.Errorf("%w: root %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, specRoot, rootUnread[0], substrate)
+	}
+	return nil
+}
+
+// checkSubstrateDevices verifies that no checked bind in t overlaps any
+// substrate device in devices by host-entry identity. When readOnlyOnly
+// is true, only ReadOnly binds are checked; when ignoreMissing is true,
+// absent device paths are skipped.
+func (t treeWorld) checkSubstrateDevices(substrate string, devices []string, readOnlyOnly, ignoreMissing bool) error {
+	var checkIdx []int
+	for i, b := range t.binds {
+		if !readOnlyOnly || b.ReadOnly {
+			checkIdx = append(checkIdx, i)
+		}
+	}
+	if len(checkIdx) == 0 {
+		return nil
+	}
+	devs, m, err := resolveSubstrateDevices(t.mounts, devices, ignoreMissing)
+	if err != nil || len(devs) == 0 {
+		return err
+	}
+	prefix := ""
+	if readOnlyOnly {
+		prefix = "read-only grant "
+	}
+	for _, i := range checkIdx {
+		b := t.binds[i]
+		var src named
+		if i < len(t.sources) {
+			src = t.sources[i]
+		} else {
+			cp, err := canonical(b.hostSource())
+			if err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
+			}
+			e, unread, err := hostEntry(m, cp, true)
+			if err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
+			}
+			src = named{entry: e, unread: unread}
+		}
+		for _, d := range devs {
+			if rel, via := src.entry.judge(d.ent); rel != apart {
+				return fmt.Errorf("%w: %s%s overlaps %s %s%s", ErrUndeliverable, prefix, b.Source, substrate, d.path, via)
+			}
+			if len(d.unread) > 0 {
+				return fmt.Errorf("%w: substrate device %s: its spelling %s, so %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], b.Source)
+			}
+		}
+		if len(src.unread) > 0 {
+			return fmt.Errorf("%w: %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, b.Source, src.unread[0], substrate)
+		}
+	}
+	return nil
 }
 
 // identity is an entry's identity on the host — the device and inode
@@ -361,8 +515,10 @@ func lineageOf(p string) (lineage, error) {
 type entry []lineage
 
 // hostEntry reads the entry of the canonical path p, with the mounts
-// beneath it where beneath is set — a grant's, which a rule covers
-// whole; never the tree's, whose own mounts are the caller's shape.
+// beneath it where beneath is set — a grant's (which a rule covers
+// whole) or a tree's when checking that no submount exposes the
+// platform's execution substrate; omitted when judging whether a grant
+// writes the tree's own entry.
 // A spelling the caller cannot read — an origin's, a mount's beneath
 // — is unread where a directory the caller owns bars it: the
 // payload, running as the caller, may open that directory from
@@ -547,14 +703,14 @@ func resolveGrant(root, p, what string) (bind, error) {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return bind{}, fmt.Errorf("%w: %s %q is not a clean absolute path", ErrUndeliverable, what, p)
 	}
-	host, err := os.Stat(p)
+	hostFI, err := os.Stat(p)
 	if err != nil {
 		return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
 	}
 	// A file granted under a Root with another name on the host could
 	// be the tree's own file under that name — a hard link into the
 	// tree, which no path can see — so a file grant has one name.
-	if root != "" && !host.IsDir() {
+	if root != "" && !hostFI.IsDir() {
 		n, err := fileLinks(p)
 		if err != nil {
 			return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
@@ -563,16 +719,16 @@ func resolveGrant(root, p, what string) (bind, error) {
 			return bind{}, fmt.Errorf("%w: %s %s has %d names on the host; a file granted under a Root has one", ErrUndeliverable, what, p, n)
 		}
 	}
+	host, err := canonical(p)
+	if err != nil {
+		return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
+	}
 	if root == "" || !grantsLandInTree {
 		// A grant lands at its host path: canonical, where the mount
 		// table records it; and on a platform where the tree is never
 		// presented at "/" and a host path has no spelling inside it,
 		// under a Root as well.
-		target, err := canonical(p)
-		if err != nil {
-			return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
-		}
-		return bind{Source: p, Target: target}, nil
+		return bind{Source: p, Host: host, Target: host}, nil
 	}
 	// Every component of the target, walked from the tree down, must
 	// be a real entry: a symlink anywhere on the way is a target the
@@ -587,11 +743,11 @@ func resolveGrant(root, p, what string) (bind, error) {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return bind{}, fmt.Errorf("%w: %s %s passes through a symlink in the tree (%s)", ErrUndeliverable, what, p, strings.TrimPrefix(dir, root))
 		}
-		if dir == filepath.Join(root, p) && fi.IsDir() != host.IsDir() {
-			return bind{}, fmt.Errorf("%w: %s %s is a %s on the host but a %s in the tree", ErrUndeliverable, what, p, kind(host.IsDir()), kind(fi.IsDir()))
+		if dir == filepath.Join(root, p) && fi.IsDir() != hostFI.IsDir() {
+			return bind{}, fmt.Errorf("%w: %s %s is a %s on the host but a %s in the tree", ErrUndeliverable, what, p, kind(hostFI.IsDir()), kind(fi.IsDir()))
 		}
 	}
-	return bind{Source: p, Target: filepath.Join(root, p)}, nil
+	return bind{Source: p, Host: host, Target: filepath.Join(root, p)}, nil
 }
 
 func kind(dir bool) string {
