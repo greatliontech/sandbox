@@ -4292,6 +4292,37 @@ func TestContainmentByIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(filepath.Join(lk, "locked"), 0o700) })
+	requireTree(t)
+	worldBin := filepath.Join(worldTree, "world")
+	worldBytes, err := os.ReadFile(worldBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "world"), worldBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	boundNull := filepath.Join(t.TempDir(), "bound-null")
+	if err := os.WriteFile(boundNull, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount("/dev/null", boundNull, "", syscall.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mounting /dev/null at %s: %v", boundNull, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(boundNull, 0) })
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(tree, boundNull)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, boundNull), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cleanMultiTree := worldFixture(t, own)
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(cleanMultiTree, boundNull)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cleanMultiTree, boundNull), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disjoint := t.TempDir()
 	errc := make(chan error, 1)
 	go func() {
 		if err := nslinux.DropAllCapabilities(); err != nil {
@@ -4307,28 +4338,97 @@ func TestContainmentByIdentity(t *testing.T) {
 			errc <- fmt.Errorf("a barred bind of the tree's parent beneath a grant: %v, want refused as holding the tree", err)
 			return
 		}
-		_, err = resolveTree(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: own, Access: ReadWrite}}}, none)
+		twOwnTree, err := resolveTree(Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: own, Access: ReadWrite}}}, none)
+		if err == nil {
+			err = twOwnTree.checkUnread()
+		}
 		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "cannot be read (permission denied), so what it names is not judged against the tree") {
 			errc <- fmt.Errorf("a barred filesystem beneath a grant: %v, want refused as unjudged", err)
 			return
 		}
 		// Without a Root, a single grant or single rendezvous directory
-		// holding a caller-barred submount is refused as unjudged even
-		// when no tree or second grant exists to pair it against.
-		_, err = resolveTree(Spec{Exec: "/bin/true", PathGrants: []PathGrant{{Path: own, Access: ReadWrite}}}, none)
+		// holding a caller-barred submount is refused as unjudged by
+		// checkUnread once positive overlap checks pass, while positive
+		// pairwise and substrate-device overlaps take precedence over
+		// unread submounts across all rows.
+		twGrant, err := resolveTree(Spec{Exec: "/bin/true", PathGrants: []PathGrant{{Path: own, Access: ReadWrite}}}, none)
+		if err == nil {
+			err = twGrant.checkUnread()
+		}
 		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "grant "+own+": its spelling ") || !strings.Contains(err.Error(), "cannot be read (permission denied), so what it names is not judged") {
 			errc <- fmt.Errorf("a single rootless grant holding a barred submount: %v, want refused as unjudged", err)
 			return
 		}
-		_, err = resolveTree(Spec{Exec: "/bin/true", RuntimeDir: own}, none)
+		if _, err := resolveWorld(Spec{
+			Exec:       worldBin,
+			Network:    true,
+			Limits:     Limits{CPUSeconds: 60},
+			PathGrants: []PathGrant{{Path: own, Access: ReadWrite}},
+		}, minimalRow(), 0); !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "grant "+own+": its spelling ") || !strings.Contains(err.Error(), "cannot be read (permission denied), so what it names is not judged") {
+			errc <- fmt.Errorf("Minimal row single ReadWrite grant holding a barred submount: %v, want refused by checkUnread", err)
+			return
+		}
+		twRun, err := resolveTree(Spec{Exec: "/bin/true", RuntimeDir: own}, none)
+		if err == nil {
+			err = twRun.checkUnread()
+		}
 		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "runtime dir "+own+": its spelling ") || !strings.Contains(err.Error(), "cannot be read (permission denied), so what it names is not judged") {
 			errc <- fmt.Errorf("a single rootless runtime dir holding a barred submount: %v, want refused as unjudged", err)
 			return
 		}
+		twPairRunOwn, err := resolveTree(Spec{Exec: "/bin/true", PathGrants: []PathGrant{{Path: disjoint, Access: ReadWrite}}, RuntimeDir: own}, none)
+		if err == nil {
+			err = twPairRunOwn.checkUnread()
+		}
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "runtime dir "+own+": its spelling ") || !strings.Contains(err.Error(), "so what it names is not judged against grant "+disjoint) {
+			errc <- fmt.Errorf("barred runtime dir beside disjoint grant: %v, want runtime dir vs grant unread refusal", err)
+			return
+		}
+		twPairGrantOwn, err := resolveTree(Spec{Exec: "/bin/true", PathGrants: []PathGrant{{Path: own, Access: ReadWrite}}, RuntimeDir: disjoint}, none)
+		if err == nil {
+			err = twPairGrantOwn.checkUnread()
+		}
+		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "grant "+own+": its spelling ") || !strings.Contains(err.Error(), "so what it names is not judged against runtime dir "+disjoint) {
+			errc <- fmt.Errorf("barred grant beside disjoint runtime dir: %v, want grant vs runtime dir unread refusal", err)
+			return
+		}
+		twRO, err := resolveTree(Spec{Exec: "/bin/true", PathGrants: []PathGrant{{Path: own, Access: ReadOnly}}}, none)
+		if err != nil {
+			errc <- fmt.Errorf("resolveTree on barred ReadOnly grant before substrate check: %v", err)
+			return
+		}
+		if err := twRO.checkSubstrateDevices("writable substrate device", []string{own}, true, true); !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "overlaps writable substrate device") {
+			errc <- fmt.Errorf("positive substrate overlap did not precede unread submount: %v", err)
+			return
+		}
+		for _, rootDir := range []string{tree, cleanMultiTree} {
+			for _, r := range []row{strongRow(), osRow()} {
+				if _, err := resolveWorld(Spec{
+					Root:       rootDir,
+					Exec:       "/world",
+					PathGrants: []PathGrant{{Path: own, Access: ReadOnly}, {Path: boundNull, Access: ReadOnly}},
+				}, r, 3); !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "overlaps Linux execution substrate /dev/null") {
+					errc <- fmt.Errorf("tier %v Root (%s) multi-grant positive substrate overlap after barred grant: %v, want /dev/null substrate overlap", r.tier, rootDir, err)
+					return
+				}
+			}
+		}
+		for _, grants := range [][]PathGrant{
+			{{Path: own, Access: ReadWrite}, {Path: own, Access: ReadOnly}},
+			{{Path: own, Access: ReadWrite}, {Path: shared, Access: ReadWrite}, {Path: aliased, Access: ReadOnly}},
+		} {
+			if _, err := resolveTree(Spec{Exec: "/bin/true", PathGrants: grants}, none); !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "overlap") {
+				errc <- fmt.Errorf("rootless multi-grant positive overlap with barred grant (%+v): %v, want overlap", grants, err)
+				return
+			}
+		}
 		// The tree's own origin barred: a tree reached through a bind
 		// of its parent, the parent's own spelling closed, is not
 		// judged against a grant above that spelling.
-		_, err = resolveTree(Spec{Exec: "/payload", Root: filepath.Join(q, "tree"), PathGrants: []PathGrant{{Path: lk, Access: ReadWrite}}}, none)
+		twBarredOrigin, err := resolveTree(Spec{Exec: "/payload", Root: filepath.Join(q, "tree"), PathGrants: []PathGrant{{Path: lk, Access: ReadWrite}}}, none)
+		if err == nil {
+			err = twBarredOrigin.checkUnread()
+		}
 		if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "cannot be read (permission denied), so grant "+lk+" is not judged against it") { // whichever barred spelling is met first: the closed parent's own, or one through an earlier bind above it
 			errc <- fmt.Errorf("a grant above the tree's barred origin: %v, want refused as unjudged", err)
 			return
@@ -4351,23 +4451,8 @@ func TestContainmentByIdentity(t *testing.T) {
 	// paths outside /proc and /dev — or mounted beneath a clean granted
 	// directory — carry no symlink hop through /proc or /dev, and are
 	// refused by host-entry identity and mount-origin lineage on both
-	// Strong and OS rows, with and without a Root.
-	requireTree(t)
-	worldBin := filepath.Join(worldTree, "world")
-
-	hasUntriggeredAutofs := func(dir string) bool {
-		m, rerr := readMounts()
-		if rerr != nil {
-			return true
-		}
-		for _, mb := range m.beneath(dir) {
-			if errors.Is(mb.err, errUntriggered) {
-				return true
-			}
-		}
-		return false
-	}
-
+	// Strong and OS rows, with and without a Root (even when /proc or
+	// /dev carries an untriggered autofs submount such as binfmt_misc).
 	type substrateBindCase struct {
 		name  string
 		path  string
@@ -4386,17 +4471,15 @@ func TestContainmentByIdentity(t *testing.T) {
 	t.Cleanup(func() { syscall.Unmount(boundProcSub, 0) })
 	bindCases = append(bindCases, substrateBindCase{"bound-proc-sub", boundProcSub, true, "overlaps Linux execution substrate /proc"})
 
-	if !hasUntriggeredAutofs("/proc") {
-		boundProc := filepath.Join(t.TempDir(), "bound-proc")
-		if err := os.Mkdir(boundProc, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := syscall.Mount("/proc", boundProc, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-			t.Fatalf("bind-mounting /proc at %s: %v", boundProc, err)
-		}
-		t.Cleanup(func() { syscall.Unmount(boundProc, syscall.MNT_DETACH) })
-		bindCases = append(bindCases, substrateBindCase{"bound-proc", boundProc, true, "overlaps Linux execution substrate /proc"})
+	boundProc := filepath.Join(t.TempDir(), "bound-proc")
+	if err := os.Mkdir(boundProc, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := syscall.Mount("/proc", boundProc, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		t.Fatalf("bind-mounting /proc at %s: %v", boundProc, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(boundProc, syscall.MNT_DETACH) })
+	bindCases = append(bindCases, substrateBindCase{"bound-proc", boundProc, true, "overlaps Linux execution substrate /proc"})
 
 	if fi, serr := os.Stat("/dev/shm"); serr == nil && fi.IsDir() {
 		boundDevShm := filepath.Join(t.TempDir(), "bound-dev-shm")
@@ -4409,26 +4492,16 @@ func TestContainmentByIdentity(t *testing.T) {
 		t.Cleanup(func() { syscall.Unmount(boundDevShm, 0) })
 		bindCases = append(bindCases, substrateBindCase{"bound-dev-shm", boundDevShm, true, "overlaps Linux execution substrate /dev"})
 	}
-	if !hasUntriggeredAutofs("/dev") {
-		boundDev := filepath.Join(t.TempDir(), "bound-dev")
-		if err := os.Mkdir(boundDev, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := syscall.Mount("/dev", boundDev, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-			t.Fatalf("bind-mounting /dev at %s: %v", boundDev, err)
-		}
-		t.Cleanup(func() { syscall.Unmount(boundDev, syscall.MNT_DETACH) })
-		bindCases = append(bindCases, substrateBindCase{"bound-dev", boundDev, true, "overlaps Linux execution substrate /dev"})
-	}
-
-	boundNull := filepath.Join(t.TempDir(), "bound-null")
-	if err := os.WriteFile(boundNull, nil, 0o644); err != nil {
+	boundDev := filepath.Join(t.TempDir(), "bound-dev")
+	if err := os.Mkdir(boundDev, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mount("/dev/null", boundNull, "", syscall.MS_BIND, ""); err != nil {
-		t.Fatalf("bind-mounting /dev/null at %s: %v", boundNull, err)
+	if err := syscall.Mount("/dev", boundDev, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		t.Fatalf("bind-mounting /dev at %s: %v", boundDev, err)
 	}
-	t.Cleanup(func() { syscall.Unmount(boundNull, 0) })
+	t.Cleanup(func() { syscall.Unmount(boundDev, syscall.MNT_DETACH) })
+	bindCases = append(bindCases, substrateBindCase{"bound-dev", boundDev, true, "overlaps Linux execution substrate /dev"})
+
 	bindCases = append(bindCases, substrateBindCase{"bound-null", boundNull, false, "overlaps Linux execution substrate /dev/null"})
 
 	holder := t.TempDir()
@@ -4442,18 +4515,16 @@ func TestContainmentByIdentity(t *testing.T) {
 	t.Cleanup(func() { syscall.Unmount(holderProc, 0) })
 	bindCases = append(bindCases, substrateBindCase{"holder-proc-submount", holder, true, "overlaps Linux execution substrate /proc"})
 
-	if !hasUntriggeredAutofs("/proc") {
-		holderFull := t.TempDir()
-		holderFullProc := filepath.Join(holderFull, "proc")
-		if err := os.Mkdir(holderFullProc, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := syscall.Mount("/proc", holderFullProc, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-			t.Fatalf("bind-mounting /proc at %s: %v", holderFullProc, err)
-		}
-		t.Cleanup(func() { syscall.Unmount(holderFullProc, syscall.MNT_DETACH) })
-		bindCases = append(bindCases, substrateBindCase{"holder-full-proc-submount", holderFull, true, "overlaps Linux execution substrate /proc"})
+	holderFull := t.TempDir()
+	holderFullProc := filepath.Join(holderFull, "proc")
+	if err := os.Mkdir(holderFullProc, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := syscall.Mount("/proc", holderFullProc, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		t.Fatalf("bind-mounting /proc at %s: %v", holderFullProc, err)
+	}
+	t.Cleanup(func() { syscall.Unmount(holderFullProc, syscall.MNT_DETACH) })
+	bindCases = append(bindCases, substrateBindCase{"holder-full-proc-submount", holderFull, true, "overlaps Linux execution substrate /proc"})
 
 	subTree := worldFixture(t)
 	for _, bc := range bindCases {
@@ -4558,16 +4629,12 @@ func TestContainmentByIdentity(t *testing.T) {
 		return dst
 	}
 
-	if !hasUntriggeredAutofs("/dev") {
-		rootBoundDev := mountBoundSubstrateRoot("root-bound-dev", "/dev", "null", syscall.MS_BIND|syscall.MS_REC, syscall.MNT_DETACH)
-		rootCases = append(rootCases, substrateRootCase{"root-is-bound-dev", rootBoundDev, "/null", "overlaps Linux execution substrate /dev"})
-	}
+	rootBoundDev := mountBoundSubstrateRoot("root-bound-dev", "/dev", "null", syscall.MS_BIND|syscall.MS_REC, syscall.MNT_DETACH)
+	rootCases = append(rootCases, substrateRootCase{"root-is-bound-dev", rootBoundDev, "/null", "overlaps Linux execution substrate /dev"})
 	rootBoundProcSub := mountBoundSubstrateRoot("root-bound-proc-kernel", "/proc/sys/kernel", "ostype", syscall.MS_BIND, 0)
 	rootCases = append(rootCases, substrateRootCase{"root-is-bound-proc-kernel", rootBoundProcSub, "/ostype", "overlaps Linux execution substrate /proc"})
-	if !hasUntriggeredAutofs("/proc") {
-		rootBoundProc := mountBoundSubstrateRoot("root-bound-proc", "/proc", "version", syscall.MS_BIND|syscall.MS_REC, syscall.MNT_DETACH)
-		rootCases = append(rootCases, substrateRootCase{"root-is-bound-proc", rootBoundProc, "/version", "overlaps Linux execution substrate /proc"})
-	}
+	rootBoundProc := mountBoundSubstrateRoot("root-bound-proc", "/proc", "version", syscall.MS_BIND|syscall.MS_REC, syscall.MNT_DETACH)
+	rootCases = append(rootCases, substrateRootCase{"root-is-bound-proc", rootBoundProc, "/version", "overlaps Linux execution substrate /proc"})
 
 	treeWithProcSub := worldFixture(t)
 	hostProcPoint := filepath.Join(treeWithProcSub, "hostproc")

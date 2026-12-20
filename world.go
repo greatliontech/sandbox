@@ -39,9 +39,10 @@ func (b bind) hostSource() string {
 // canonical target it lands on. A platform's row maps it to its
 // mechanism: a pivot and binds, an allowlist at host paths.
 type treeWorld struct {
-	root  string
-	exec  string
-	binds []bind
+	root     string
+	specRoot string
+	exec     string
+	binds    []bind
 	// hostCmd and hostWorkDir are the entrypoint and the working
 	// directory as a row presenting the tree at its host path sees
 	// them: inside the tree, the tree's root where no working
@@ -51,11 +52,15 @@ type treeWorld struct {
 	hostWorkDir string
 	// runtime indexes the rendezvous directory's bind, -1 where none.
 	runtime int
-	// mounts and sources retain the mount snapshot and resolved host
-	// entries (parallel to binds) computed by resolveTree so platform
-	// substrate-device checks reuse one mount reading and judgement.
-	mounts  *mounts
-	sources []named
+	// mounts, treeUnread, sources, and targets retain the mount
+	// snapshot and resolved host/tree entries (parallel to binds)
+	// computed by resolveTree so platform substrate checks reuse one
+	// mount reading and positive overlap diagnoses precede fallback
+	// unread refusals.
+	mounts     *mounts
+	treeUnread []string
+	sources    []named
+	targets    []named
 }
 
 // hostNameMax is the longest hostname a row presents: the Linux
@@ -160,6 +165,7 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 			return undeliverable("exec %s: %v", spec.Exec, err)
 		}
 		t.root = root
+		t.specRoot = spec.Root
 		t.exec = resolved
 		t.hostCmd = filepath.Join(root, resolved)
 		t.hostWorkDir = root
@@ -229,6 +235,8 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 		if err != nil {
 			return undeliverable("root %s: %v", spec.Root, err)
 		}
+		t.specRoot = spec.Root
+		t.treeUnread = treeUnread
 		for _, p := range paths {
 			h, ok := hosts[p.path]
 			if !ok {
@@ -241,12 +249,6 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 				return undeliverable("%s %s lies within the tree %s%s", p.what, p.path, spec.Root, via)
 			case holdsEntry:
 				return undeliverable("%s %s holds the tree %s%s", p.what, p.path, spec.Root, via)
-			}
-			if len(h.unread) > 0 {
-				return undeliverable("%s %s: its spelling %s, so what it names is not judged against the tree", p.what, p.path, h.unread[0])
-			}
-			if len(treeUnread) > 0 {
-				return undeliverable("root %s: its spelling %s, so %s %s is not judged against it", spec.Root, treeUnread[0], p.what, p.path)
 			}
 		}
 	}
@@ -313,35 +315,82 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 			if rel, via := a.target.entry.judge(b.target.entry); rel != apart {
 				return undeliverable("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
 			}
-			for _, n := range []struct {
-				own   string
-				other string
-				where named
-			}{{a.bind.Source, b.bind.Source, a.source}, {b.bind.Source, a.bind.Source, b.source}, {a.bind.Source, b.bind.Source, a.target}, {b.bind.Source, a.bind.Source, b.target}} {
-				if len(n.where.unread) > 0 {
-					return undeliverable("grant %s: its spelling %s, so what it names is not judged against grant %s", n.own, n.where.unread[0], n.other)
-				}
-			}
 		}
 	}
 	sources := make([]named, len(placements))
+	targets := make([]named, len(placements))
 	for i, a := range placements {
-		what := "grant"
-		if i == t.runtime {
-			what = "runtime dir"
-		}
-		if len(a.source.unread) > 0 {
-			return undeliverable("%s %s: its spelling %s, so what it names is not judged", what, a.bind.Source, a.source.unread[0])
-		}
-		if len(a.target.unread) > 0 {
-			return undeliverable("%s %s: its spelling %s, so what it names in the tree is not judged", what, a.bind.Source, a.target.unread[0])
-		}
 		sources[i] = a.source
+		targets[i] = a.target
 	}
 	t.binds = binds
 	t.mounts = m
 	t.sources = sources
+	t.targets = targets
 	return t, nil
+}
+
+// checkUnread refuses any root, grant, or rendezvous directory carrying
+// an unjudged spelling (an untriggered automount or a submount or
+// origin barred by a caller-owned directory) once positive containment,
+// pairwise-overlap, and platform-substrate overlap judgements have
+// found no concrete overlap to report first.
+func (t treeWorld) checkUnread() error {
+	what := func(i int) string {
+		if i == t.runtime {
+			return "runtime dir"
+		}
+		return "grant"
+	}
+	if t.root != "" {
+		for i, b := range t.binds {
+			if i < len(t.sources) && len(t.sources[i].unread) > 0 {
+				return fmt.Errorf("%w: %s %s: its spelling %s, so what it names is not judged against the tree", ErrUndeliverable, what(i), b.Source, t.sources[i].unread[0])
+			}
+			if len(t.treeUnread) > 0 {
+				return fmt.Errorf("%w: root %s: its spelling %s, so %s %s is not judged against it", ErrUndeliverable, t.specRoot, t.treeUnread[0], what(i), b.Source)
+			}
+		}
+	}
+	for i := range t.binds {
+		for j := i + 1; j < len(t.binds); j++ {
+			var srcI, srcJ, dstI, dstJ named
+			if i < len(t.sources) {
+				srcI = t.sources[i]
+			}
+			if j < len(t.sources) {
+				srcJ = t.sources[j]
+			}
+			if i < len(t.targets) {
+				dstI = t.targets[i]
+			}
+			if j < len(t.targets) {
+				dstJ = t.targets[j]
+			}
+			for _, n := range []struct {
+				own, other int
+				where      named
+			}{
+				{i, j, srcI},
+				{j, i, srcJ},
+				{i, j, dstI},
+				{j, i, dstJ},
+			} {
+				if len(n.where.unread) > 0 {
+					return fmt.Errorf("%w: %s %s: its spelling %s, so what it names is not judged against %s %s", ErrUndeliverable, what(n.own), t.binds[n.own].Source, n.where.unread[0], what(n.other), t.binds[n.other].Source)
+				}
+			}
+		}
+	}
+	for i, b := range t.binds {
+		if i < len(t.sources) && len(t.sources[i].unread) > 0 {
+			return fmt.Errorf("%w: %s %s: its spelling %s, so what it names is not judged", ErrUndeliverable, what(i), b.Source, t.sources[i].unread[0])
+		}
+		if i < len(t.targets) && len(t.targets[i].unread) > 0 {
+			return fmt.Errorf("%w: %s %s: its spelling %s, so what it names in the tree is not judged", ErrUndeliverable, what(i), b.Source, t.targets[i].unread[0])
+		}
+	}
+	return nil
 }
 
 type subDev struct {
@@ -388,31 +437,36 @@ func resolveSubstrateDevices(m *mounts, devices []string, ignoreMissing bool) ([
 
 // checkSubstrateRoot verifies that t.root (mounts beneath included)
 // does not overlap any substrate entry in devices by host-entry
-// identity or mount-origin lineage.
-func (t treeWorld) checkSubstrateRoot(specRoot, substrate string, devices []string) error {
+// identity or mount-origin lineage. Any unjudged spelling on a device
+// or on t.root is returned in unreadErr once every device has been
+// checked for a positive overlap, so callers can check positive bind
+// overlaps before falling back to unreadErr.
+func (t treeWorld) checkSubstrateRoot(specRoot, substrate string, devices []string) (unreadErr, err error) {
 	if t.root == "" {
-		return nil
+		return nil, nil
 	}
 	devs, m, err := resolveSubstrateDevices(t.mounts, devices, false)
 	if err != nil || len(devs) == 0 {
-		return err
+		return nil, err
 	}
 	rootEnt, rootUnread, err := hostEntry(m, t.root, true)
 	if err != nil {
-		return fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
+		return nil, fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
 	}
 	for _, d := range devs {
 		if rel, via := rootEnt.judge(d.ent); rel != apart {
-			return fmt.Errorf("%w: root %s overlaps %s %s%s", ErrUndeliverable, specRoot, substrate, d.path, via)
+			return nil, fmt.Errorf("%w: root %s overlaps %s %s%s", ErrUndeliverable, specRoot, substrate, d.path, via)
 		}
+	}
+	for _, d := range devs {
 		if len(d.unread) > 0 {
-			return fmt.Errorf("%w: substrate device %s: its spelling %s, so root %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], specRoot)
+			return fmt.Errorf("%w: substrate device %s: its spelling %s, so root %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], specRoot), nil
 		}
 	}
 	if len(rootUnread) > 0 {
-		return fmt.Errorf("%w: root %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, specRoot, rootUnread[0], substrate)
+		return fmt.Errorf("%w: root %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, specRoot, rootUnread[0], substrate), nil
 	}
-	return nil
+	return nil, nil
 }
 
 // checkSubstrateDevices verifies that no checked bind in t overlaps any
@@ -420,6 +474,14 @@ func (t treeWorld) checkSubstrateRoot(specRoot, substrate string, devices []stri
 // is true, only ReadOnly binds are checked; when ignoreMissing is true,
 // absent device paths are skipped.
 func (t treeWorld) checkSubstrateDevices(substrate string, devices []string, readOnlyOnly, ignoreMissing bool) error {
+	unreadErr, err := t.judgeSubstrateDevices(substrate, devices, readOnlyOnly, ignoreMissing)
+	if err != nil {
+		return err
+	}
+	return unreadErr
+}
+
+func (t treeWorld) judgeSubstrateDevices(substrate string, devices []string, readOnlyOnly, ignoreMissing bool) (unreadErr, err error) {
 	var checkIdx []int
 	for i, b := range t.binds {
 		if !readOnlyOnly || b.ReadOnly {
@@ -427,45 +489,53 @@ func (t treeWorld) checkSubstrateDevices(substrate string, devices []string, rea
 		}
 	}
 	if len(checkIdx) == 0 {
-		return nil
+		return nil, nil
 	}
 	devs, m, err := resolveSubstrateDevices(t.mounts, devices, ignoreMissing)
 	if err != nil || len(devs) == 0 {
-		return err
+		return nil, err
 	}
 	prefix := ""
 	if readOnlyOnly {
 		prefix = "read-only grant "
 	}
-	for _, i := range checkIdx {
-		b := t.binds[i]
-		var src named
+	srcs := make([]named, len(checkIdx))
+	for k, i := range checkIdx {
 		if i < len(t.sources) {
-			src = t.sources[i]
-		} else {
-			cp, err := canonical(b.hostSource())
-			if err != nil {
-				return fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
-			}
-			e, unread, err := hostEntry(m, cp, true)
-			if err != nil {
-				return fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
-			}
-			src = named{entry: e, unread: unread}
+			srcs[k] = t.sources[i]
+			continue
 		}
+		b := t.binds[i]
+		cp, err := canonical(b.hostSource())
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
+		}
+		e, unread, err := hostEntry(m, cp, true)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
+		}
+		srcs[k] = named{entry: e, unread: unread}
+	}
+	for k, i := range checkIdx {
+		b := t.binds[i]
 		for _, d := range devs {
-			if rel, via := src.entry.judge(d.ent); rel != apart {
-				return fmt.Errorf("%w: %s%s overlaps %s %s%s", ErrUndeliverable, prefix, b.Source, substrate, d.path, via)
+			if rel, via := srcs[k].entry.judge(d.ent); rel != apart {
+				return nil, fmt.Errorf("%w: %s%s overlaps %s %s%s", ErrUndeliverable, prefix, b.Source, substrate, d.path, via)
 			}
-			if len(d.unread) > 0 {
-				return fmt.Errorf("%w: substrate device %s: its spelling %s, so %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], b.Source)
-			}
-		}
-		if len(src.unread) > 0 {
-			return fmt.Errorf("%w: %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, b.Source, src.unread[0], substrate)
 		}
 	}
-	return nil
+	for k, i := range checkIdx {
+		b := t.binds[i]
+		for _, d := range devs {
+			if len(d.unread) > 0 {
+				return fmt.Errorf("%w: substrate device %s: its spelling %s, so %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], b.Source), nil
+			}
+		}
+		if len(srcs[k].unread) > 0 {
+			return fmt.Errorf("%w: %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, b.Source, srcs[k].unread[0], substrate), nil
+		}
+	}
+	return nil, nil
 }
 
 // identity is an entry's identity on the host — the device and inode

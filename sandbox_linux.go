@@ -271,6 +271,9 @@ func resolveWorld(spec Spec, r row, landlockABI int) (world, error) {
 		}
 		w.landlock = landlockRules(t.root, t.binds, landlockABI)
 	}
+	if err := t.checkUnread(); err != nil {
+		return world{}, err
+	}
 	return w, nil
 }
 
@@ -401,26 +404,26 @@ func linuxSubstrateTargets() []string {
 // itself, any Root targeting or hopping through /proc or /dev on the
 // host, or any Root whose host entry (mounts beneath included)
 // overlaps the five /dev pseudo-devices, /proc, or /dev.
-func checkLinuxRootSubstrate(specRoot string, t treeWorld) error {
+func checkLinuxRootSubstrate(specRoot string, t treeWorld) (unreadErr, err error) {
 	if t.root == "/" {
-		return fmt.Errorf("%w: root %s overlaps Linux execution substrate /proc and /dev", ErrUndeliverable, specRoot)
+		return nil, fmt.Errorf("%w: root %s overlaps Linux execution substrate /proc and /dev", ErrUndeliverable, specRoot)
 	}
 	walkPath := specRoot
 	if !filepath.IsAbs(walkPath) {
 		wd, err := os.Getwd()
 		if err != nil {
-			return fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
+			return nil, fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
 		}
 		walkPath = wd + "/" + walkPath
 	}
-	_, _, err := walkInTree("/", walkPath, func(cur string) error {
+	_, _, err = walkInTree("/", walkPath, func(cur string) error {
 		return checkSubstrateTreePath("root "+specRoot, cur)
 	})
 	if err != nil {
 		if errors.Is(err, ErrUndeliverable) {
-			return err
+			return nil, err
 		}
-		return fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
+		return nil, fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
 	}
 	return t.checkSubstrateRoot(specRoot, "Linux execution substrate", linuxSubstrateTargets())
 }
@@ -432,11 +435,11 @@ func checkLinuxRootSubstrate(specRoot string, t treeWorld) error {
 // identity and mount-origin lineage against the five /dev
 // pseudo-devices, /proc, and /dev (including bind mounts of /proc,
 // /dev, or submounts such as /dev/shm at or beneath a granted path).
-func checkLinuxSubstrateBinds(subRoot string, t treeWorld) error {
+func checkLinuxSubstrateBinds(subRoot string, t treeWorld) (unreadErr, err error) {
 	if err := checkSubstrateBinds(subRoot, t.binds); err != nil {
-		return err
+		return nil, err
 	}
-	return t.checkSubstrateDevices("Linux execution substrate", linuxSubstrateTargets(), false, false)
+	return t.judgeSubstrateDevices("Linux execution substrate", linuxSubstrateTargets(), false, false)
 }
 
 // checkHostSubstrate verifies that the Strong row without a Root can
@@ -448,8 +451,12 @@ func checkHostSubstrate(t treeWorld) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := checkLinuxSubstrateBinds("/", t); err != nil {
+	bindsUnreadErr, err := checkLinuxSubstrateBinds("/", t)
+	if err != nil {
 		return "", err
+	}
+	if bindsUnreadErr != nil {
+		return "", bindsUnreadErr
 	}
 	return resolvedWD, nil
 }
@@ -466,7 +473,8 @@ func checkHostSubstrate(t treeWorld) (string, error) {
 // or /dev; and no bind target, source hop, or host entry may collide
 // with /proc or /dev.
 func checkRootSubstrate(t treeWorld, specRoot, statedExec, statedWorkDir string) (stageRoot bool, resolvedWD string, err error) {
-	if err := checkLinuxRootSubstrate(specRoot, t); err != nil {
+	rootUnreadErr, err := checkLinuxRootSubstrate(specRoot, t)
+	if err != nil {
 		return false, "", err
 	}
 	for _, sub := range []string{"proc", "dev"} {
@@ -491,8 +499,15 @@ func checkRootSubstrate(t treeWorld, specRoot, statedExec, statedWorkDir string)
 	if err != nil {
 		return false, "", err
 	}
-	if err := checkLinuxSubstrateBinds(t.root, t); err != nil {
+	bindsUnreadErr, err := checkLinuxSubstrateBinds(t.root, t)
+	if err != nil {
 		return false, "", err
+	}
+	if rootUnreadErr != nil {
+		return false, "", rootUnreadErr
+	}
+	if bindsUnreadErr != nil {
+		return false, "", bindsUnreadErr
 	}
 	return stageRoot, resolvedWD, nil
 }
@@ -507,14 +522,24 @@ func checkRootSubstrate(t treeWorld, specRoot, statedExec, statedWorkDir string)
 // substrate or silently turning a ReadOnly tree or grant writable under
 // Landlock's union semantics).
 func checkOSRootSubstrate(specRoot string, t treeWorld) error {
+	var rootUnreadErr error
 	subRoot := "/"
 	if t.root != "" {
-		if err := checkLinuxRootSubstrate(specRoot, t); err != nil {
+		var err error
+		rootUnreadErr, err = checkLinuxRootSubstrate(specRoot, t)
+		if err != nil {
 			return err
 		}
 		subRoot = t.root
 	}
-	return checkLinuxSubstrateBinds(subRoot, t)
+	bindsUnreadErr, err := checkLinuxSubstrateBinds(subRoot, t)
+	if err != nil {
+		return err
+	}
+	if rootUnreadErr != nil {
+		return rootUnreadErr
+	}
+	return bindsUnreadErr
 }
 
 // landlockRules is the OS row's allowlist over the resolved world:

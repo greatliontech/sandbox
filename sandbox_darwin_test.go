@@ -962,6 +962,15 @@ func TestAutomountGrantRefused(t *testing.T) {
 	if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "an automount not yet triggered") {
 		t.Fatalf("a grant of %s without Root: %v, want refused as unjudged", point, err)
 	}
+	_, err = resolveWorld(Spec{
+		Exec:       must(os.Executable()),
+		Network:    true,
+		Limits:     Limits{MaxFiles: 256},
+		PathGrants: []PathGrant{{Path: point, Access: ReadWrite}},
+	}, minimalRow())
+	if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "an automount not yet triggered") {
+		t.Fatalf("a grant of %s on the Minimal row: %v, want refused as unjudged", point, err)
+	}
 }
 
 // TestSocketGrantResolves pins that a grant of a unix socket, an

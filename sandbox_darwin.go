@@ -156,9 +156,12 @@ func resolveWorld(spec Spec, r row) (world, error) {
 	}
 	w := world{cmd: t.hostCmd, workDir: t.hostWorkDir}
 	if r.tier != OS {
-		return w, nil
+		return w, t.checkUnread()
 	}
 	if err := checkOSSubstrate(t); err != nil {
+		return world{}, err
+	}
+	if err := t.checkUnread(); err != nil {
 		return world{}, err
 	}
 	if t.root != "" {
