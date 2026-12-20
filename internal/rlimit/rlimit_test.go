@@ -108,8 +108,8 @@ func TestSetStopsAtFirstFailure(t *testing.T) {
 		{Resource: 1000, Cur: 1, Max: 1},
 		{Resource: unix.RLIMIT_CORE, Cur: 0, Max: 0},
 	})
-	if err == nil {
-		t.Fatal("want error from the failing limit")
+	if !errors.Is(err, unix.EINVAL) {
+		t.Fatalf("want EINVAL from failing limit, got %v", err)
 	}
 	var after unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_CORE, &after); err != nil {

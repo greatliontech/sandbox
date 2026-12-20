@@ -368,8 +368,8 @@ func TestMinTierRefusesBeforeExec(t *testing.T) {
 }
 
 func TestNewRefusesUnknownMinTier(t *testing.T) {
-	if _, err := New(Spec{Exec: "/x", MinTier: Strong + 1}); err == nil {
-		t.Fatal("New accepted a MinTier naming no tier")
+	if _, err := New(Spec{Exec: "/x", MinTier: Strong + 1}); err == nil || !strings.Contains(err.Error(), "names no tier") {
+		t.Fatalf("New(Strong+1) = %v, want error containing %q", err, "names no tier")
 	}
 }
 
@@ -1127,9 +1127,15 @@ func TestSBPLString(t *testing.T) {
 			t.Errorf("sbplString(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"/control\x01", "/bad\xff"} {
-		if _, err := sbplString(in); err == nil {
-			t.Errorf("sbplString(%q) accepted", in)
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"/control\x01", "holds a control character"},
+		{"/bad\xff", "is not valid UTF-8"},
+	} {
+		if _, err := sbplString(tc.in); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("sbplString(%q) err = %v, want error containing %q", tc.in, err, tc.want)
 		}
 	}
 }

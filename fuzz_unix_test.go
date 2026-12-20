@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,8 +106,9 @@ func FuzzStatInTree(f *testing.F) {
 		}
 		fi, resolved, err := statInTree(tree, p)
 		if strings.ContainsRune(p, 0) {
-			if err == nil {
-				t.Fatalf("statInTree(%q) succeeded despite NUL byte: %q", p, resolved)
+			var pathErr *os.PathError
+			if !errors.As(err, &pathErr) {
+				t.Fatalf("statInTree(%q) = (%v, %q, %v), want *os.PathError", p, fi, resolved, err)
 			}
 			return
 		}

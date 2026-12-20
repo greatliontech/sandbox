@@ -49,8 +49,8 @@ func TestLockedMountFlagsFailsLoudOnStatfsError(t *testing.T) {
 	// A path that cannot be statfs'd cannot have its locked flags
 	// repeated; proceeding would trade the real diagnostic for a
 	// confusing kernel EPERM, so the verb refuses instead.
-	if _, err := lockedMountFlags("/nonexistent/nslinux-test"); err == nil {
-		t.Error("want error when statfs fails")
+	if _, err := lockedMountFlags("/nonexistent/nslinux-test"); !errors.Is(err, unix.ENOENT) {
+		t.Errorf("lockedMountFlags(/nonexistent/nslinux-test) = %v, want ENOENT", err)
 	}
 }
 
@@ -134,8 +134,8 @@ func TestMountsByKernelWord(t *testing.T) {
 	if at, err := m.At("/x/c/f"); err != nil || at == nil || at.ID != 591 {
 		t.Errorf("At(/x/c/f) = %+v, %v; want the mount over", at, err)
 	}
-	if _, err := m.At("/x/locked/m"); err == nil {
-		t.Error("At of an unreadable point: want the error")
+	if _, err := m.At("/x/locked/m"); !errors.Is(err, unix.EACCES) {
+		t.Errorf("At(/x/locked/m) = %v, want EACCES", err)
 	}
 	visible, unread := m.Beneath("/x")
 	var ids2 []int

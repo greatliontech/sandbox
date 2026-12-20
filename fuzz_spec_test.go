@@ -5,6 +5,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -30,13 +31,12 @@ func FuzzSpecValidation(f *testing.F) {
 		}
 		sb, newErr := New(spec)
 		if spec.MinTier < None || spec.MinTier > Strong {
-			if newErr == nil {
-				t.Fatalf("New accepted out-of-range MinTier %d", spec.MinTier)
+			if newErr == nil || !strings.Contains(newErr.Error(), "names no tier") {
+				t.Fatalf("New(MinTier=%d) err = %v, want error containing %q", spec.MinTier, newErr, "names no tier")
 			}
-		}
-		if grantPath != "" && Access(access) != ReadOnly && Access(access) != ReadWrite {
-			if newErr == nil {
-				t.Fatalf("New accepted invalid Access %d", access)
+		} else if grantPath != "" && Access(access) != ReadOnly && Access(access) != ReadWrite {
+			if newErr == nil || !strings.Contains(newErr.Error(), "has invalid Access") {
+				t.Fatalf("New(Access=%d) err = %v, want error containing %q", access, newErr, "has invalid Access")
 			}
 		}
 		if execPath == "" && newErr == nil {

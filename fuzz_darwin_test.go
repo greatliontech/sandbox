@@ -28,13 +28,18 @@ func FuzzSBPLStringAndProfile(f *testing.F) {
 			}
 		}
 		q, qErr := sbplString(root)
-		if !utf8.ValidString(root) || hasControl {
-			if qErr == nil {
-				t.Fatalf("sbplString(%q) succeeded on invalid UTF-8 or control character: %q", root, q)
+		switch {
+		case !utf8.ValidString(root):
+			if qErr == nil || !strings.Contains(qErr.Error(), "is not valid UTF-8") {
+				t.Fatalf("sbplString(%q) = (%q, %v), want invalid UTF-8 error", root, q, qErr)
 			}
-		} else if qErr != nil {
+		case hasControl:
+			if qErr == nil || !strings.Contains(qErr.Error(), "holds a control character") {
+				t.Fatalf("sbplString(%q) = (%q, %v), want control character error", root, q, qErr)
+			}
+		case qErr != nil:
 			t.Fatalf("sbplString(%q) failed on valid input: %v", root, qErr)
-		} else {
+		default:
 			if len(q) < 2 || q[0] != '"' || q[len(q)-1] != '"' {
 				t.Fatalf("sbplString(%q) = %q, missing outer quotes", root, q)
 			}

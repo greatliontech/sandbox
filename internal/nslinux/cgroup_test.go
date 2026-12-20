@@ -174,8 +174,8 @@ func TestParseSelfCgroupSkipsV1Lines(t *testing.T) {
 }
 
 func TestParseSelfCgroupNoV2Entry(t *testing.T) {
-	if _, err := parseSelfCgroup([]byte("12:memory:/legacy\n")); err == nil {
-		t.Fatal("want error for membership without a v2 entry")
+	if _, err := parseSelfCgroup([]byte("12:memory:/legacy\n")); err == nil || !strings.Contains(err.Error(), "no v2 entry") {
+		t.Fatalf("parseSelfCgroup without v2 entry = %v, want error containing %q", err, "no v2 entry")
 	}
 }
 
@@ -198,8 +198,8 @@ func TestParseSelfCgroupRejectsUnsafePaths(t *testing.T) {
 	}
 	// Leading whitespace before "0::" is malformed, while trailing spaces in
 	// a valid cgroup directory name must be preserved rather than trimmed.
-	if _, err := parseSelfCgroup([]byte(" 0::/ok\n")); err == nil {
-		t.Fatal("parseSelfCgroup accepted leading whitespace before 0::")
+	if _, err := parseSelfCgroup([]byte(" 0::/ok\n")); err == nil || !strings.Contains(err.Error(), "no v2 entry") {
+		t.Fatalf("parseSelfCgroup leading whitespace = %v, want error containing %q", err, "no v2 entry")
 	}
 	if got, err := parseSelfCgroup([]byte("0::/dir with space \r\n")); err != nil || got != "/dir with space " {
 		t.Fatalf("parseSelfCgroup trailing space = (%q, %v), want (%q, nil)", got, err, "/dir with space ")
@@ -301,8 +301,8 @@ func TestCreateFailsWhenNoAncestryDirAccepts(t *testing.T) {
 	restrict(t, filepath.Join(h.Root, "a"), 0o555)
 	restrict(t, h.Root, 0o555)
 
-	if _, err := h.Create("s1", nil); err == nil {
-		t.Fatal("want error when no ancestry directory accepts creation")
+	if _, err := h.Create("s1", nil); !errors.Is(err, ErrNoAncestryBase) {
+		t.Fatalf("Create when no ancestry directory accepts = %v, want ErrNoAncestryBase", err)
 	}
 }
 
@@ -540,8 +540,8 @@ func TestKillFreezesBeforeDraining(t *testing.T) {
 		"cgroup.procs":  "1\n",
 	})
 	restrict(t, filepath.Join(cg.Dir, "cgroup.procs"), 0o200) // unreadable: drain fails
-	if err := cg.Kill(); err == nil {
-		t.Fatal("want error when the member list cannot be read")
+	if err := cg.Kill(); !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "cgroup: read procs:") {
+		t.Fatalf("Kill() with unreadable cgroup.procs = %v, want fs.ErrPermission from cgroup: read procs", err)
 	}
 	data, _ := os.ReadFile(filepath.Join(cg.Dir, "cgroup.freeze"))
 	if got := string(data); got != "1" {
@@ -575,8 +575,9 @@ func TestKillFallsBackWhenCgroupKillRefuses(t *testing.T) {
 
 func TestKillFailsWithoutKillOrFreeze(t *testing.T) {
 	cg := cgroupFixture(t, nil)
-	if err := cg.Kill(); err == nil {
-		t.Fatal("want error when neither cgroup.kill nor cgroup.freeze exists")
+	err := cg.Kill()
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "cgroup: kill:") || !strings.Contains(err.Error(), "cgroup: freeze:") {
+		t.Fatalf("Kill() without kill or freeze = %v, want fs.ErrNotExist naming both cgroup: kill and cgroup: freeze", err)
 	}
 }
 
@@ -979,8 +980,9 @@ func TestSystemdDelegationBoundaries(t *testing.T) {
 		if err := os.WriteFile(modeFile, []byte("fail"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := querySystemdUnitCached(context.Background(), true, unit); err == nil {
-			t.Fatal("expected failure when fake systemctl exits 1")
+		var exitErr *exec.ExitError
+		if _, err := querySystemdUnitCached(context.Background(), true, unit); !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("querySystemdUnitCached on failing systemctl = %v, want *exec.ExitError with exit code 1", err)
 		}
 
 		// 3. Subsequent call after transient error recovers, invokes systemctl once, and caches.

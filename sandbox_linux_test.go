@@ -437,6 +437,20 @@ func TestRootWorldSubstrateReadOnlyTrees(t *testing.T) {
 	}
 }
 
+func setupReadOnlyFileGrant(grantPath string) func(t *testing.T, tree string) Spec {
+	return func(t *testing.T, tree string) Spec {
+		t.Helper()
+		target := filepath.Join(tree, grantPath)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: grantPath, Access: ReadOnly}}}
+	}
+}
+
 // Substrate conflicts are refused before cloning as ErrUndeliverable:
 // a Root whose /proc or /dev is a file or symlink, an Exec or WorkDir
 // overlapping /proc or /dev, or a grant/RuntimeDir landing on or
@@ -516,30 +530,14 @@ func TestRootSubstrateRefusals(t *testing.T) {
 			},
 		},
 		{
-			name: "grant-on-dev-null",
-			want: "overlaps Linux execution substrate /dev",
-			setup: func(t *testing.T, tree string) Spec {
-				if err := os.MkdirAll(filepath.Join(tree, "dev"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(tree, "dev", "null"), nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				return Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: "/dev/null", Access: ReadOnly}}}
-			},
+			name:  "grant-on-dev-null",
+			want:  "overlaps Linux execution substrate /dev",
+			setup: setupReadOnlyFileGrant("/dev/null"),
 		},
 		{
-			name: "grant-on-proc-version",
-			want: "overlaps Linux execution substrate /proc",
-			setup: func(t *testing.T, tree string) Spec {
-				if err := os.MkdirAll(filepath.Join(tree, "proc"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(tree, "proc", "version"), nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				return Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: "/proc/version", Access: ReadOnly}}}
-			},
+			name:  "grant-on-proc-version",
+			want:  "overlaps Linux execution substrate /proc",
+			setup: setupReadOnlyFileGrant("/proc/version"),
 		},
 		{
 			name: "runtime-dir-under-dev",
@@ -589,17 +587,9 @@ func TestOSRowSubstrateRefusals(t *testing.T) {
 		setup func(t *testing.T, tree string) Spec
 	}{
 		{
-			name: "ro-grant-dev-null",
-			want: "overlaps Linux execution substrate /dev",
-			setup: func(t *testing.T, tree string) Spec {
-				if err := os.MkdirAll(filepath.Join(tree, "dev"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(tree, "dev", "null"), nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				return Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: "/dev/null", Access: ReadOnly}}}
-			},
+			name:  "ro-grant-dev-null",
+			want:  "overlaps Linux execution substrate /dev",
+			setup: setupReadOnlyFileGrant("/dev/null"),
 		},
 		{
 			name: "ro-grant-dev-dir",
@@ -612,31 +602,14 @@ func TestOSRowSubstrateRefusals(t *testing.T) {
 			},
 		},
 		{
-			name: "ro-grant-symlink-to-dev-null",
-			want: "overlaps Linux execution substrate /dev/null",
-			setup: func(t *testing.T, tree string) Spec {
-				target := filepath.Join(tree, linkToNull)
-				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(target, nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				return Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: linkToNull, Access: ReadOnly}}}
-			},
+			name:  "ro-grant-symlink-to-dev-null",
+			want:  "overlaps Linux execution substrate /dev/null",
+			setup: setupReadOnlyFileGrant(linkToNull),
 		},
 		{
-			name: "ro-grant-proc-version",
-			want: "overlaps Linux execution substrate /proc",
-			setup: func(t *testing.T, tree string) Spec {
-				if err := os.MkdirAll(filepath.Join(tree, "proc"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(tree, "proc", "version"), nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-				return Spec{Exec: "/world", Root: tree, PathGrants: []PathGrant{{Path: "/proc/version", Access: ReadOnly}}}
-			},
+			name:  "ro-grant-proc-version",
+			want:  "overlaps Linux execution substrate /proc",
+			setup: setupReadOnlyFileGrant("/proc/version"),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2354,15 +2327,16 @@ func TestZombieCPUClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err == nil {
-		t.Fatal("the child survived its kill")
+	var exitErr *exec.ExitError
+	if err := cmd.Wait(); !errors.As(err, &exitErr) {
+		t.Fatalf("cmd.Wait() = %v, want *exec.ExitError after kill", err)
 	}
 	if own < 100*time.Millisecond || own > 30*time.Second {
 		t.Fatalf("the zombie's clock read %v for a spinner killed past a tenth of a second", own)
 	}
 	// A reaped process keeps no clock to read.
-	if _, err := zombieCPUTime(pid); err == nil {
-		t.Fatal("a reaped process's clock was read")
+	if _, err := zombieCPUTime(pid); !errors.Is(err, unix.ECHILD) {
+		t.Fatalf("zombieCPUTime on reaped process = %v, want ECHILD", err)
 	}
 }
 

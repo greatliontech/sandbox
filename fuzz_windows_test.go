@@ -111,8 +111,8 @@ func FuzzResolveInTree(f *testing.F) {
 		}
 		fi, rel, err := resolveInTree(tree, p)
 		if strings.ContainsRune(p, 0) {
-			if err == nil {
-				t.Fatalf("resolveInTree(%q) succeeded despite NUL byte: %q", p, rel)
+			if !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("resolveInTree(%q) = (%v, %q, %v), want os.ErrInvalid", p, fi, rel, err)
 			}
 			return
 		}

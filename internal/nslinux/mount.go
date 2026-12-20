@@ -25,9 +25,11 @@ func PrivatizeMounts() error {
 	return nil
 }
 
-// LinuxDevices names the five standard pseudo-devices exposed as
+// LinuxDevices returns the five standard pseudo-devices exposed as
 // Linux's minimal execution substrate under a Root.
-var LinuxDevices = []string{"null", "zero", "full", "random", "urandom"}
+func LinuxDevices() [5]string {
+	return [...]string{"null", "zero", "full", "random", "urandom"}
+}
 
 // StageRoot overmounts root with a private in-memory tmpfs carrying
 // read-only binds of root's original top-level entries (recreating
@@ -122,7 +124,7 @@ func MountSubstrate(root string) error {
 	if err := unix.Mount("tmpfs", devDir, "tmpfs", unix.MS_NOSUID|unix.MS_NOEXEC, "size=64k,mode=0755"); err != nil {
 		return fmt.Errorf("substrate: mount /dev tmpfs: %w", err)
 	}
-	for _, name := range LinuxDevices {
+	for _, name := range LinuxDevices() {
 		dst := filepath.Join(devDir, name)
 		f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o444)
 		if err != nil {

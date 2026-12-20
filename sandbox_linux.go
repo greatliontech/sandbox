@@ -345,8 +345,9 @@ func checkOSRootSubstrate(t treeWorld) error {
 	// Canonicalize all paths before reading mountinfo (matching
 	// resolveTree) so any triggered automount is listed and every
 	// path handed to hostEntry obeys its canonical-path precondition.
-	devPaths := make([]string, len(nslinux.LinuxDevices))
-	for i, name := range nslinux.LinuxDevices {
+	linuxDevices := nslinux.LinuxDevices()
+	devPaths := make([]string, len(linuxDevices))
+	for i, name := range linuxDevices {
 		p := "/dev/" + name
 		cp, err := canonical(p)
 		if err != nil {
@@ -373,7 +374,7 @@ func checkOSRootSubstrate(t treeWorld) error {
 	}
 	devs := make([]subDev, 0, len(devPaths))
 	for i, cp := range devPaths {
-		p := "/dev/" + nslinux.LinuxDevices[i]
+		p := "/dev/" + linuxDevices[i]
 		e, devUnread, derr := hostEntry(m, cp, false)
 		if derr != nil {
 			return fmt.Errorf("%w: substrate device %s: %v", ErrUndeliverable, p, derr)
@@ -416,7 +417,7 @@ func landlockRules(root string, binds []bind, abi int) []nslinux.LandlockRule {
 	} else {
 		rules = append(rules, nslinux.LandlockRule{Path: root, Access: readExec})
 		devRW := nslinux.LandlockDeviceRW()
-		for _, name := range nslinux.LinuxDevices {
+		for _, name := range nslinux.LinuxDevices() {
 			rules = append(rules, nslinux.LandlockRule{Path: "/dev/" + name, Access: devRW})
 		}
 	}
