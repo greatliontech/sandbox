@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -23,10 +24,9 @@ import (
 	"testing"
 	"time"
 
-	seccomp "github.com/elastic/go-seccomp-bpf"
-	"github.com/elastic/go-seccomp-bpf/arch"
 	"github.com/greatliontech/sandbox/internal/nslinux"
 	"github.com/greatliontech/sandbox/internal/testdemand"
+	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
 )
 
@@ -1148,16 +1148,16 @@ func TestForeignABICallKilled(t *testing.T) {
 }
 
 // Every name the deny list spells exists on at least one supported
-// architecture; the native policy assembles; and a table without a
-// name simply omits it (the i386 table lacks kexec_file_load, the
-// 64-bit tables lack the time64 spellings).
+// architecture; every policy assembles on every supported architecture;
+// and a table without a name simply omits it (the i386 table lacks
+// kexec_file_load, the 64-bit tables lack the time64 spellings).
 func TestPolicyNamesResolve(t *testing.T) {
-	tables := []*arch.Info{arch.X86_64, arch.AARCH64, arch.I386, arch.ARM}
+	tables := nslinux.SupportedArches()
 	for _, group := range strongDenied() {
 		for _, name := range group {
 			found := false
 			for _, tb := range tables {
-				if _, ok := tb.SyscallNames[name]; ok {
+				if _, ok := tb.SyscallNum(name); ok {
 					found = true
 				}
 			}
@@ -1166,54 +1166,106 @@ func TestPolicyNamesResolve(t *testing.T) {
 			}
 		}
 	}
-	native, err := arch.GetInfo("")
+	native, err := nslinux.NativeArch()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := strongSeccompPolicy(native)
-	if _, err := pol.Assemble(); err != nil {
+	if _, err := strongSeccompPolicy(native).Assemble(native); err != nil {
 		t.Fatalf("native policy does not assemble: %v", err)
 	}
 	for _, tb := range tables {
-		for _, pol := range []seccomp.Policy{strongSeccompPolicy(tb), osSeccompPolicy(tb, false), osSeccompPolicy(tb, true)} {
-			for _, g := range pol.Syscalls {
-				if len(g.Names)+len(g.NamesWithCondtions) == 0 {
+		for _, pol := range []nslinux.SeccompPolicy{strongSeccompPolicy(tb), osSeccompPolicy(tb, false), osSeccompPolicy(tb, true)} {
+			for _, g := range pol.Groups {
+				if len(g.Names)+len(g.Conditionals) == 0 {
 					t.Errorf("%s policy carries an empty group", tb.Name)
 				}
-				for _, n := range g.NamesWithCondtions {
-					if _, ok := tb.SyscallNames[n.Name]; !ok {
+				for _, n := range g.Conditionals {
+					if _, ok := tb.SyscallNum(n.Name); !ok {
 						t.Errorf("%s policy names %s, which %s lacks", tb.Name, n.Name, tb.Name)
 					}
 				}
 				for _, n := range g.Names {
-					if _, ok := tb.SyscallNames[n]; !ok {
+					if _, ok := tb.SyscallNum(n); !ok {
 						t.Errorf("%s policy names %s, which %s lacks", tb.Name, n, tb.Name)
 					}
 				}
 			}
-			// The assembler resolves the running architecture itself,
-			// so only the native table's policies assemble here.
-			if tb.ID == native.ID {
-				if _, err := pol.Assemble(); err != nil {
-					t.Errorf("%s policy does not assemble: %v", tb.Name, err)
-				}
+			insns, err := pol.Assemble(tb)
+			if err != nil {
+				t.Errorf("%s policy does not assemble: %v", tb.Name, err)
+				continue
+			}
+			vm, err := bpf.NewVM(insns)
+			if err != nil {
+				t.Errorf("%s assembled policy rejected by bpf.NewVM: %v", tb.Name, err)
+				continue
+			}
+			// Simulate mount(2) (denied with EPERM on every policy) and read(2)
+			// (allowed on every policy) across all four architectures.
+			mountNR, _ := tb.SyscallNum("mount")
+			readNR, _ := tb.SyscallNum("read")
+			if got := evalSeccompVM(t, vm, mountNR, tb.AuditID, 0); got != nslinux.ActionErrno {
+				t.Errorf("%s policy VM on mount: got %#x, want ActionErrno (%#x)", tb.Name, got, nslinux.ActionErrno)
+			}
+			if got := evalSeccompVM(t, vm, readNR, tb.AuditID, 0); got != nslinux.ActionAllow {
+				t.Errorf("%s policy VM on read: got %#x, want ActionAllow (%#x)", tb.Name, got, nslinux.ActionAllow)
+			}
+		}
+		// Simulate network-denied osSeccompPolicy on socket(AF_UNIX),
+		// socket(AF_INET), socket(AF_UNIX | 1<<32), and (on i386) socketcall.
+		netInsns, err := osSeccompPolicy(tb, false).Assemble(tb)
+		if err != nil {
+			t.Fatalf("%s osSeccompPolicy(false) Assemble: %v", tb.Name, err)
+		}
+		netVM, err := bpf.NewVM(netInsns)
+		if err != nil {
+			t.Fatalf("%s osSeccompPolicy(false) NewVM: %v", tb.Name, err)
+		}
+		sockNR, _ := tb.SyscallNum("socket")
+		refused := nslinux.ErrnoAction(unix.EAFNOSUPPORT)
+		if got := evalSeccompVM(t, netVM, sockNR, tb.AuditID, unix.AF_UNIX); got != nslinux.ActionAllow {
+			t.Errorf("%s socket(AF_UNIX): got %#x, want ActionAllow", tb.Name, got)
+		}
+		if got := evalSeccompVM(t, netVM, sockNR, tb.AuditID, unix.AF_INET); got != refused {
+			t.Errorf("%s socket(AF_INET): got %#x, want EAFNOSUPPORT (%#x)", tb.Name, got, refused)
+		}
+		if got := evalSeccompVM(t, netVM, sockNR, tb.AuditID, uint64(unix.AF_UNIX)|(1<<32)); got != refused {
+			t.Errorf("%s socket(AF_UNIX|1<<32): got %#x, want EAFNOSUPPORT (%#x)", tb.Name, got, refused)
+		}
+		if scNR, ok := tb.SyscallNum("socketcall"); ok {
+			if got := evalSeccompVM(t, netVM, scNR, tb.AuditID, 1); got != refused {
+				t.Errorf("%s socketcall(SYS_SOCKET): got %#x, want EAFNOSUPPORT", tb.Name, got)
+			}
+			if got := evalSeccompVM(t, netVM, scNR, tb.AuditID, 8); got != refused {
+				t.Errorf("%s socketcall(SYS_SOCKETPAIR): got %#x, want EAFNOSUPPORT", tb.Name, got)
+			}
+			if got := evalSeccompVM(t, netVM, scNR, tb.AuditID, 3); got != nslinux.ActionAllow {
+				t.Errorf("%s socketcall(SYS_CONNECT): got %#x, want ActionAllow", tb.Name, got)
 			}
 		}
 	}
-	i386 := strongSeccompPolicy(arch.I386)
-	for _, g := range i386.Syscalls {
+	for _, g := range strongSeccompPolicy(nslinux.ArchI386()).Groups {
 		for _, n := range g.Names {
 			if n == "kexec_file_load" {
 				t.Error("kexec_file_load kept in the i386 policy, where it does not exist")
 			}
 		}
 	}
+	for _, a64 := range []nslinux.Arch{nslinux.ArchX86_64(), nslinux.ArchAArch64()} {
+		for _, g := range strongSeccompPolicy(a64).Groups {
+			for _, n := range g.Names {
+				if n == "clock_settime64" || n == "clock_adjtime64" {
+					t.Errorf("%s kept in the 64-bit %s policy, where it does not exist", n, a64.Name)
+				}
+			}
+		}
+	}
 	// An ABI multiplexing the socket calls through socketcall refuses
 	// the socket and socketpair calls whole, by call number.
 	var calls []uint64
-	for _, g := range osSeccompPolicy(arch.I386, false).Syscalls {
-		for _, n := range g.NamesWithCondtions {
-			if n.Name == "socketcall" && len(n.Conditions) == 1 && n.Conditions[0].Operation == seccomp.Equal {
+	for _, g := range osSeccompPolicy(nslinux.ArchI386(), false).Groups {
+		for _, n := range g.Conditionals {
+			if n.Name == "socketcall" && len(n.Conditions) == 1 && n.Conditions[0].Op == nslinux.Equal {
 				calls = append(calls, n.Conditions[0].Value)
 			}
 		}
@@ -1221,9 +1273,23 @@ func TestPolicyNamesResolve(t *testing.T) {
 	if fmt.Sprint(calls) != "[1 8]" {
 		t.Errorf("i386 network denial refuses socketcall calls %v, want [1 8] (socket, socketpair)", calls)
 	}
-	if got := osSeccompPolicy(arch.X86_64, false).Syscalls; len(got) != len(strongSeccompPolicy(arch.X86_64).Syscalls)+1 {
-		t.Errorf("x86_64 network denial adds %d groups to the Strong policy, want 1", len(got)-len(strongSeccompPolicy(arch.X86_64).Syscalls))
+	if got := osSeccompPolicy(nslinux.ArchX86_64(), false).Groups; len(got) != len(strongSeccompPolicy(nslinux.ArchX86_64()).Groups)+1 {
+		t.Errorf("x86_64 network denial adds %d groups to the Strong policy, want 1", len(got)-len(strongSeccompPolicy(nslinux.ArchX86_64()).Groups))
 	}
+}
+
+func evalSeccompVM(tb testing.TB, vm *bpf.VM, nr, auditArch uint32, arg0 uint64) uint32 {
+	tb.Helper()
+	var pkt [64]byte
+	binary.BigEndian.PutUint32(pkt[0:4], nr)
+	binary.BigEndian.PutUint32(pkt[4:8], auditArch)
+	binary.BigEndian.PutUint32(pkt[16:20], uint32(arg0))
+	binary.BigEndian.PutUint32(pkt[20:24], uint32(arg0>>32))
+	out, err := vm.Run(pkt[:])
+	if err != nil {
+		tb.Fatalf("vm.Run: %v", err)
+	}
+	return uint32(out)
 }
 
 // Hardening does not depend on a Root: the host-view world is just as

@@ -16,9 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	seccomp "github.com/elastic/go-seccomp-bpf"
-	"github.com/elastic/go-seccomp-bpf/arch"
-
 	"github.com/greatliontech/sandbox/internal/nslinux"
 	"github.com/greatliontech/sandbox/internal/rlimit"
 	"golang.org/x/sys/unix"
@@ -714,7 +711,7 @@ func composeInit() (execPlan, error) {
 			}
 			return execPlan{}, err
 		}
-		if err := harden(func(native *arch.Info) seccomp.Policy { return osSeccompPolicy(native, !cfg.DenyNetwork) }); err != nil {
+		if err := harden(func(native nslinux.Arch) nslinux.SeccompPolicy { return osSeccompPolicy(native, !cfg.DenyNetwork) }); err != nil {
 			return execPlan{}, err
 		}
 	}
@@ -747,15 +744,15 @@ func composeInit() (execPlan, error) {
 // harden loads the arch guard and then the native-ABI filter policy
 // gives, which deny from the moment they load and set no_new_privs.
 // Each verb pins the goroutine to its thread, and exec follows on it.
-func harden(policy func(*arch.Info) seccomp.Policy) error {
-	native, err := arch.GetInfo("")
+func harden(policy func(nslinux.Arch) nslinux.SeccompPolicy) error {
+	native, err := nslinux.NativeArch()
 	if err != nil {
 		return fmt.Errorf("seccomp: %w", err)
 	}
 	if err := nslinux.LoadArchGuard(native); err != nil {
 		return err
 	}
-	return nslinux.LoadSeccomp(policy(native))
+	return nslinux.LoadSeccomp(native, policy(native))
 }
 
 // composeWorld delivers the Strong row's world inside the fresh mount

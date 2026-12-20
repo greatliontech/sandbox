@@ -3,8 +3,7 @@
 package sandbox
 
 import (
-	seccomp "github.com/elastic/go-seccomp-bpf"
-	"github.com/elastic/go-seccomp-bpf/arch"
+	"github.com/greatliontech/sandbox/internal/nslinux"
 	"golang.org/x/sys/unix"
 )
 
@@ -36,23 +35,23 @@ import (
 // flags, the pivoted root with no descriptor out of it, and this
 // filter, which every descendant inherits. personality stays allowed:
 // common runtimes query it at startup.
-func strongSeccompPolicy(native *arch.Info) seccomp.Policy {
-	deny := func(names ...string) seccomp.SyscallGroup {
+func strongSeccompPolicy(native nslinux.Arch) nslinux.SeccompPolicy {
+	deny := func(names ...string) nslinux.SyscallGroup {
 		var present []string
 		for _, n := range names {
-			if _, ok := native.SyscallNames[n]; ok {
+			if _, ok := native.SyscallNum(n); ok {
 				present = append(present, n)
 			}
 		}
-		return seccomp.SyscallGroup{Action: seccomp.ActionErrno, Names: present}
+		return nslinux.SyscallGroup{Action: nslinux.ActionErrno, Names: present}
 	}
-	var groups []seccomp.SyscallGroup
+	var groups []nslinux.SyscallGroup
 	for _, family := range strongDenied() {
 		if g := deny(family...); len(g.Names) > 0 {
 			groups = append(groups, g)
 		}
 	}
-	return seccomp.Policy{DefaultAction: seccomp.ActionAllow, Syscalls: groups}
+	return nslinux.SeccompPolicy{DefaultAction: nslinux.ActionAllow, Groups: groups}
 }
 
 // osSeccompPolicy is the OS row's syscall filter for the native ABI
@@ -70,35 +69,34 @@ func strongSeccompPolicy(native *arch.Info) seccomp.Policy {
 // Landlock's TCP rights, where the kernel has them, are applied
 // beside this, never in its place: UDP and raw sockets are outside
 // them (docs/specs/sandbox.md, the ladder).
-func osSeccompPolicy(native *arch.Info, network bool) seccomp.Policy {
+func osSeccompPolicy(native nslinux.Arch, network bool) nslinux.SeccompPolicy {
 	policy := strongSeccompPolicy(native)
 	if network {
 		return policy
 	}
-	// The action's low sixteen bits carry the errno the caller sees.
-	refused := seccomp.ActionErrno | seccomp.Action(unix.EAFNOSUPPORT)
-	var names []seccomp.NameWithConditions
+	refused := nslinux.ErrnoAction(unix.EAFNOSUPPORT)
+	var conds []nslinux.ConditionalSyscall
 	for _, name := range []string{"socket", "socketpair"} {
-		if _, ok := native.SyscallNames[name]; !ok {
+		if _, ok := native.SyscallNum(name); !ok {
 			continue
 		}
-		names = append(names, seccomp.NameWithConditions{
+		conds = append(conds, nslinux.ConditionalSyscall{
 			Name:       name,
-			Conditions: seccomp.ArgumentConditions{{Argument: 0, Operation: seccomp.NotEqual, Value: unix.AF_UNIX}},
+			Conditions: []nslinux.ArgCondition{{Argument: 0, Op: nslinux.NotEqual, Value: unix.AF_UNIX}},
 		})
 	}
-	if len(names) > 0 {
-		policy.Syscalls = append(policy.Syscalls, seccomp.SyscallGroup{Action: refused, NamesWithCondtions: names})
+	if len(conds) > 0 {
+		policy.Groups = append(policy.Groups, nslinux.SyscallGroup{Action: refused, Conditionals: conds})
 	}
-	if _, ok := native.SyscallNames["socketcall"]; ok {
+	if _, ok := native.SyscallNum("socketcall"); ok {
 		// socketcall's first argument is the call: SYS_SOCKET (1) and
 		// SYS_SOCKETPAIR (8) of linux/net.h.
 		const sysSocket, sysSocketpair = 1, 8
-		policy.Syscalls = append(policy.Syscalls, seccomp.SyscallGroup{
+		policy.Groups = append(policy.Groups, nslinux.SyscallGroup{
 			Action: refused,
-			NamesWithCondtions: []seccomp.NameWithConditions{
-				{Name: "socketcall", Conditions: seccomp.ArgumentConditions{{Argument: 0, Operation: seccomp.Equal, Value: sysSocket}}},
-				{Name: "socketcall", Conditions: seccomp.ArgumentConditions{{Argument: 0, Operation: seccomp.Equal, Value: sysSocketpair}}},
+			Conditionals: []nslinux.ConditionalSyscall{
+				{Name: "socketcall", Conditions: []nslinux.ArgCondition{{Argument: 0, Op: nslinux.Equal, Value: sysSocket}}},
+				{Name: "socketcall", Conditions: []nslinux.ArgCondition{{Argument: 0, Op: nslinux.Equal, Value: sysSocketpair}}},
 			},
 		})
 	}

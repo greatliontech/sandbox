@@ -11,7 +11,6 @@ import (
 	"slices"
 	"syscall"
 
-	"github.com/elastic/go-seccomp-bpf/arch"
 	"github.com/greatliontech/sandbox/internal/nslinux"
 )
 
@@ -164,7 +163,7 @@ func probeHost(ctx context.Context) (hostFacts, error) {
 			f.namespaces = fmt.Errorf("namespaces: %w", refused)
 		}
 	}
-	if _, err := arch.GetInfo(""); err != nil {
+	if _, err := nslinux.NativeArch(); err != nil {
 		f.seccompKill = fmt.Errorf("seccomp: %w", err)
 	} else {
 		f.seccompKill = nslinux.KillProcessAvailable()
