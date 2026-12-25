@@ -41,7 +41,7 @@ func minimalRow() row { return row{tier: Minimal} }
 // sandbox.md, the ladder: sandbox never bare-execs).
 func (r row) refuses(spec Spec) error {
 	undeliverable := func(what string) error {
-		return fmt.Errorf("%w: the %s row %s", ErrUndeliverable, r.tier, what)
+		return undeliverablef("the %s row %s", r.tier, what)
 	}
 	if r.tier == OS {
 		if spec.Hostname != "" {

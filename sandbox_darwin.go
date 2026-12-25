@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"unicode/utf8"
 
-	"github.com/greatliontech/sandbox/internal/rlimit"
 	"golang.org/x/sys/unix"
 )
 
@@ -143,9 +142,6 @@ type world struct {
 // file on the host) while writes are denied outside ReadWrite grants,
 // RuntimeDir, and standard character devices.
 func resolveWorld(spec Spec, r row) (world, error) {
-	undeliverable := func(format string, a ...any) (world, error) {
-		return world{}, fmt.Errorf("%w: "+format, append([]any{ErrUndeliverable}, a...)...)
-	}
 	checkEntry := executableFile
 	if spec.Root != "" {
 		checkEntry = checkMachO
@@ -166,7 +162,7 @@ func resolveWorld(spec Spec, r row) (world, error) {
 	}
 	if t.root != "" {
 		if w.root, err = kernelPath(t.root); err != nil {
-			return undeliverable("root %s: %v", spec.Root, err)
+			return world{}, undeliverableCause(err, "root %s: %v", spec.Root, err)
 		}
 	}
 	for i, b := range t.binds {
@@ -175,7 +171,7 @@ func resolveWorld(spec Spec, r row) (world, error) {
 			what = "runtime dir"
 		}
 		if b.Target, err = kernelPath(b.Source); err != nil {
-			return undeliverable("%s %s: %v", what, b.Source, err)
+			return world{}, undeliverableCause(err, "%s %s: %v", what, b.Source, err)
 		}
 		if i == t.runtime {
 			w.runtime = b.Target
@@ -394,7 +390,7 @@ func (s *darwinSandbox) Start(ctx context.Context) error {
 	if r.tier == OS {
 		cfg.Self = self
 		if cfg.Profile, err = profile(s.spec, w, self); err != nil {
-			return fmt.Errorf("%w: %v", ErrUndeliverable, err)
+			return undeliverableCause(err, "%v", err)
 		}
 		if profileOverride != "" {
 			cfg.Profile = profileOverride
@@ -569,14 +565,10 @@ func composeInit() (execPlan, error) {
 			return execPlan{}, intentError{fmt.Errorf("chdir %s: %w", cfg.WorkDir, err)}
 		}
 	}
-	payload := execPlan{Cmd: cfg.Cmd, Args: cfg.Args, Env: cfg.Env}
+	payload := execPlan{Cmd: cfg.Cmd, Args: cfg.Args, Env: cfg.Env, Rlimits: cfg.Rlimits}
 	if cfg.Profile == "" {
-		if err := rlimit.Set(cfg.Rlimits); err != nil {
-			return execPlan{}, intentError{fmt.Errorf("bound: %w", err)}
-		}
 		return payload, nil
 	}
-	payload.Rlimits = cfg.Rlimits
 	plan, err := json.Marshal(payload)
 	if err != nil {
 		return execPlan{}, fmt.Errorf("encode the second stage's plan: %w", err)
@@ -611,14 +603,8 @@ func runStage() {
 	}
 	var plan execPlan
 	if err := json.Unmarshal([]byte(os.Getenv(envPlan)), &plan); err != nil {
-		report(statusApplyFailed + fmt.Sprintf("decode the second stage's plan: %v", err))
+		report(formatStatusFailure(statusApplyFailed, fmt.Sprintf("decode the second stage's plan: %v", err), err))
 		os.Exit(127)
-	}
-	if len(plan.Rlimits) > 0 {
-		if err := rlimit.Set(plan.Rlimits); err != nil {
-			report(statusFailed + fmt.Sprintf("bound: %v", err))
-			os.Exit(127)
-		}
 	}
 	execPayload(status, plan)
 }

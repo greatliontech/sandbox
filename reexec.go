@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -48,6 +51,7 @@ const (
 	envProbe    = "_SANDBOX_PROBE" // the re-exec is a host probe: exit at once
 
 	statusExecing     = "\x00" // the init is about to exec the target
+	statusErrno       = "\x01" // optional "<decimal-errno>:" header immediately before reason
 	statusFailed      = "E"    // an intent the host would not deliver; the reason follows
 	statusApplyFailed = "A"    // the row's mechanism failed to apply; the reason follows
 	statusApplying    = "S"    // the init handed the run to the row's applier (a staged plan)
@@ -89,6 +93,13 @@ type execPlan struct {
 	Env     []string       `json:"env"`
 	Rlimits []rlimit.Limit `json:"rlimits,omitempty"`
 	Staged  bool           `json:"staged,omitempty"`
+
+	// pidsMaxFile and pidsMax (unserialized, Linux non-staged only) apply
+	// cgroup pids.max inside execPayload after LockOSThread and prepareExec
+	// allocations complete so no runtime thread spawn occurs after pids.max
+	// drops below the Go init's thread count.
+	pidsMaxFile *os.File
+	pidsMax     uint64
 }
 
 // runInit is the re-exec'd init: under the probe marker it exits at
@@ -116,9 +127,9 @@ func runInit() {
 	if err != nil {
 		var intent intentError
 		if errors.As(err, &intent) {
-			report(statusFailed + err.Error())
+			report(formatStatusFailure(statusFailed, err.Error(), err))
 		} else {
-			report(statusApplyFailed + err.Error())
+			report(formatStatusFailure(statusApplyFailed, err.Error(), err))
 		}
 		os.Exit(127)
 	}
@@ -137,42 +148,172 @@ func runInit() {
 		// An argument list the platform refuses is the intent's size
 		// (the payload's arguments and environment ride the
 		// applier's), not the row failing.
+		reason := fmt.Sprintf("exec %s: %v", plan.Cmd, err)
 		if errors.Is(err, syscall.E2BIG) {
-			report(statusFailed + fmt.Sprintf("exec %s: %v", plan.Cmd, err))
+			report(formatStatusFailure(statusFailed, reason, err))
 		} else {
-			report(statusApplyFailed + fmt.Sprintf("exec %s: %v", plan.Cmd, err))
+			report(formatStatusFailure(statusApplyFailed, reason, err))
 		}
 		os.Exit(127)
 	}
 	execPayload(status, plan)
 }
 
-// execPayload is the init's last act on every platform: the status
-// pipe marked close-on-exec, the sentinel written and the payload
-// execed, so the parent reads EOF exactly when the payload runs.
+// execPayload is the init's last act on every platform: OS thread pinning,
+// C-string exec buffers, and the post-limit failure scratch buffer are
+// prepared first; cgroup pids.max and late rlimits (including RLIMIT_AS)
+// are applied before the sentinel is written; the status pipe is marked
+// close-on-exec, the sentinel is written, and the payload is execed with
+// zero intervening thread creations or Go heap allocations.
 func execPayload(status *os.File, plan execPlan) {
-	if status != nil {
-		if _, err := unix.FcntlInt(status.Fd(), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
-			fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
-			os.Exit(127)
+	runtime.LockOSThread()
+	reportPreExec := func(reason string, cause error) {
+		if plan.pidsMaxFile != nil {
+			_ = plan.pidsMaxFile.Close()
 		}
-		if _, err := status.WriteString(statusExecing); err != nil {
-			// Without the sentinel a running payload would read as a
-			// death before exec; better not to run it.
-			fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
-			os.Exit(127)
+		if status != nil {
+			status.WriteString(formatStatusFailure(statusFailed, reason, cause))
+			status.Close()
+		} else {
+			fmt.Fprintln(os.Stderr, "sandbox-init:", reason)
 		}
+		os.Exit(127)
 	}
 	argv := append([]string{plan.Cmd}, plan.Args...)
-	err := syscall.Exec(plan.Cmd, argv, plan.Env)
-	// Only a failed exec returns; its reason follows the sentinel.
-	if status != nil {
-		status.WriteString(statusFailed + fmt.Sprintf("exec %s: %v", plan.Cmd, err))
-		status.Close()
-	} else {
-		fmt.Fprintln(os.Stderr, "sandbox-init: exec", plan.Cmd+":", err)
+	prep, err := prepareExec(plan.Cmd, argv, plan.Env)
+	if err != nil {
+		reportPreExec(fmt.Sprintf("exec %s: %v", plan.Cmd, err), err)
 	}
-	os.Exit(127)
+	statusFD := -1
+	if status != nil {
+		statusFD = int(status.Fd())
+		if _, err := unix.FcntlInt(uintptr(statusFD), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+			if plan.pidsMaxFile != nil {
+				_ = plan.pidsMaxFile.Close()
+			}
+			fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
+			os.Exit(127)
+		}
+	}
+	pidsFD := -1
+	if plan.pidsMaxFile != nil {
+		pidsFD = int(plan.pidsMaxFile.Fd())
+		_, _ = unix.FcntlInt(uintptr(pidsFD), unix.F_SETFD, unix.FD_CLOEXEC)
+	}
+	errBuf := make([]byte, 0, 256+len(plan.Cmd))
+	var pidsBuf [24]byte
+	execMarker := [1]byte{statusExecing[0]}
+	// Drain any concurrent GC mark phase started during package init or
+	// prepareExec and disable further GC triggers before lowering pids.max
+	// or RLIMIT_AS, so background mark workers cannot enlist or spawn OS
+	// threads after the process-count cap takes effect.
+	debug.SetGCPercent(-1)
+	finishExit := func() {
+		runtime.KeepAlive(plan.pidsMaxFile)
+		runtime.KeepAlive(status)
+		rawExit(127)
+	}
+	if pidsFD >= 0 {
+		pidsBytes := strconv.AppendUint(pidsBuf[:0], plan.pidsMax, 10)
+		wErr := rawWrite(pidsFD, pidsBytes)
+		cErr := rawClose(pidsFD)
+		if wErr != 0 || cErr != 0 {
+			pErrno := wErr
+			if pErrno == 0 {
+				pErrno = cErr
+			}
+			pText := pErrno.Error()
+			if statusFD >= 0 {
+				errBuf = append(errBuf, statusApplyFailed...)
+				if uint64(pErrno) <= math.MaxUint32 {
+					errBuf = append(errBuf, statusErrno...)
+					errBuf = strconv.AppendUint(errBuf, uint64(pErrno), 10)
+					errBuf = append(errBuf, ':')
+				}
+				errBuf = append(errBuf, "process bound: "...)
+				errBuf = append(errBuf, pText...)
+				_ = rawWrite(statusFD, errBuf)
+				_ = rawClose(statusFD)
+			} else {
+				errBuf = append(errBuf, "sandbox-init: process bound: "...)
+				errBuf = append(errBuf, pText...)
+				errBuf = append(errBuf, '\n')
+				_ = rawWrite(2, errBuf)
+			}
+			finishExit()
+		}
+	}
+	if len(plan.Rlimits) > 0 {
+		if failedLim, rErr := rlimit.SetRaw(plan.Rlimits); rErr != 0 {
+			rText := rErr.Error()
+			if statusFD >= 0 {
+				errBuf = append(errBuf, statusFailed...)
+				if uint64(rErr) <= math.MaxUint32 {
+					errBuf = append(errBuf, statusErrno...)
+					errBuf = strconv.AppendUint(errBuf, uint64(rErr), 10)
+					errBuf = append(errBuf, ':')
+				}
+				errBuf = append(errBuf, "bound: setrlimit resource "...)
+				errBuf = strconv.AppendInt(errBuf, int64(failedLim.Resource), 10)
+				errBuf = append(errBuf, " to "...)
+				errBuf = strconv.AppendUint(errBuf, failedLim.Cur, 10)
+				errBuf = append(errBuf, '/')
+				errBuf = strconv.AppendUint(errBuf, failedLim.Max, 10)
+				errBuf = append(errBuf, ": "...)
+				errBuf = append(errBuf, rText...)
+				_ = rawWrite(statusFD, errBuf)
+				_ = rawClose(statusFD)
+			} else {
+				errBuf = append(errBuf, "sandbox-init: bound: "...)
+				errBuf = append(errBuf, rText...)
+				errBuf = append(errBuf, '\n')
+				_ = rawWrite(2, errBuf)
+			}
+			finishExit()
+		}
+	}
+	if statusFD >= 0 {
+		if wErr := rawWrite(statusFD, execMarker[:]); wErr != 0 {
+			// Without the sentinel a running payload would read as a
+			// death before exec; better not to run it.
+			finishExit()
+		}
+	}
+	errno := execPrepared(prep)
+	// Only a failed exec returns; its reason follows the sentinel using
+	// pre-allocated scratch memory so an active RLIMIT_AS cannot trigger
+	// a Go heap allocation failure while reporting the kernel refusal.
+	errText := errno.Error()
+	if statusFD >= 0 {
+		errBuf = append(errBuf, statusFailed...)
+		if errno > 0 && uint64(errno) <= math.MaxUint32 {
+			errBuf = append(errBuf, statusErrno...)
+			errBuf = strconv.AppendUint(errBuf, uint64(errno), 10)
+			errBuf = append(errBuf, ':')
+		}
+		errBuf = append(errBuf, "exec "...)
+		errBuf = append(errBuf, plan.Cmd...)
+		errBuf = append(errBuf, ": "...)
+		errBuf = append(errBuf, errText...)
+		_ = rawWrite(statusFD, errBuf)
+		_ = rawClose(statusFD)
+	} else {
+		errBuf = append(errBuf, "sandbox-init: exec "...)
+		errBuf = append(errBuf, plan.Cmd...)
+		errBuf = append(errBuf, ": "...)
+		errBuf = append(errBuf, errText...)
+		errBuf = append(errBuf, '\n')
+		_ = rawWrite(2, errBuf)
+	}
+	finishExit()
+}
+
+func formatStatusFailure(marker, reason string, cause error) string {
+	var errno syscall.Errno
+	if errors.As(cause, &errno) && errno > 0 && uint64(errno) <= math.MaxUint32 {
+		return marker + statusErrno + strconv.FormatUint(uint64(errno), 10) + ":" + reason
+	}
+	return marker + reason
 }
 
 // statusPipe opens the composition-status pipe, inheritable until the
@@ -230,16 +371,36 @@ type intentError struct{ err error }
 func (e intentError) Error() string { return e.err.Error() }
 func (e intentError) Unwrap() error { return e.err }
 
+type applyFailedError struct {
+	tier   Isolation
+	reason string
+	errno  syscall.Errno
+}
+
+func (e *applyFailedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("sandbox: the %s row failed to apply on this host: %s", e.tier, e.reason)
+}
+
+func (e *applyFailedError) Unwrap() error {
+	if e == nil || e.errno == 0 {
+		return nil
+	}
+	return e.errno
+}
+
 // startFailure is Start's error for an init that did not exec the
 // payload: an intent refused, the row failing to apply, or the init
 // dying — by the caller's context, or by itself, which is the
 // re-exec contract breached (docs/specs/sandbox.md, Re-exec).
-func startFailure(tier Isolation, outcome initOutcome, reason string, status []byte, ctxErr, waitErr error) error {
+func startFailure(tier Isolation, outcome initOutcome, reason string, errno syscall.Errno, status []byte, ctxErr, waitErr error) error {
 	switch outcome {
 	case initRefused:
-		return fmt.Errorf("%w: %s", ErrUndeliverable, reason)
+		return newUndeliverableError(reason, errno)
 	case initApplyFailed:
-		return fmt.Errorf("sandbox: the %s row failed to apply on this host: %s", tier, reason)
+		return &applyFailedError{tier: tier, reason: reason, errno: errno}
 	case initDied:
 		if ctxErr != nil {
 			return fmt.Errorf("sandbox: the init was ended before exec: %w", ctxErr)
@@ -282,8 +443,22 @@ const (
 )
 
 // classifyStatus reads the status pipe's content into an outcome and,
-// for a failure, its reason.
-func classifyStatus(status []byte) (initOutcome, string) {
+// for a failure, its reason and optional syscall.Errno.
+func classifyStatus(status []byte) (initOutcome, string, syscall.Errno) {
+	decode := func(out initOutcome, body string) (initOutcome, string, syscall.Errno) {
+		if strings.HasPrefix(body, statusErrno) {
+			numStr, rest, ok := strings.Cut(strings.TrimPrefix(body, statusErrno), ":")
+			if !ok || strings.HasPrefix(numStr, "0") {
+				return initGarbled, "", 0
+			}
+			n, err := strconv.ParseUint(numStr, 10, 32)
+			if err != nil {
+				return initGarbled, "", 0
+			}
+			return out, strings.TrimSpace(rest), syscall.Errno(n)
+		}
+		return out, strings.TrimSpace(body), 0
+	}
 	st := string(status)
 	if strings.HasPrefix(st, statusApplying) {
 		// The applier was reached: nothing after the marker is the
@@ -293,35 +468,35 @@ func classifyStatus(status []byte) (initOutcome, string) {
 		// is the second stage dying before composing.
 		st = strings.TrimPrefix(st, statusApplying)
 		if st == "" {
-			return initApplierDied, ""
+			return initApplierDied, "", 0
 		}
 		switch {
 		case strings.HasPrefix(st, statusFailed):
-			return initRefused, strings.TrimSpace(strings.TrimPrefix(st, statusFailed))
+			return decode(initRefused, strings.TrimPrefix(st, statusFailed))
 		case strings.HasPrefix(st, statusApplyFailed):
-			return initApplyFailed, strings.TrimSpace(strings.TrimPrefix(st, statusApplyFailed))
+			return decode(initApplyFailed, strings.TrimPrefix(st, statusApplyFailed))
 		case strings.HasPrefix(st, statusStaged):
 			st = strings.TrimPrefix(st, statusStaged)
 			if st == "" {
-				return initStageDied, ""
+				return initStageDied, "", 0
 			}
 		default:
-			return initGarbled, ""
+			return initGarbled, "", 0
 		}
 	}
 	switch {
 	case st == "":
-		return initDied, ""
+		return initDied, "", 0
 	case st == statusExecing:
-		return initExeced, ""
+		return initExeced, "", 0
 	case strings.HasPrefix(st, statusFailed):
-		return initRefused, strings.TrimSpace(strings.TrimPrefix(st, statusFailed))
+		return decode(initRefused, strings.TrimPrefix(st, statusFailed))
 	case strings.HasPrefix(st, statusApplyFailed):
-		return initApplyFailed, strings.TrimSpace(strings.TrimPrefix(st, statusApplyFailed))
+		return decode(initApplyFailed, strings.TrimPrefix(st, statusApplyFailed))
 	case strings.HasPrefix(st, statusExecing+statusFailed):
-		return initRefused, strings.TrimSpace(strings.TrimPrefix(st, statusExecing+statusFailed))
+		return decode(initRefused, strings.TrimPrefix(st, statusExecing+statusFailed))
 	}
-	return initGarbled, ""
+	return initGarbled, "", 0
 }
 
 // initEnv is the re-exec'd init's environment: the markers it reads
@@ -351,16 +526,16 @@ func hostProbeEnv() []string {
 // concurrently with draining the status pipe so configs larger than
 // the OS pipe buffer never deadlock; a dead reader turns the write
 // into EPIPE, which the status read explains (initUnread).
-func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (initOutcome, string, []byte, error) {
+func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (initOutcome, string, syscall.Errno, []byte, error) {
 	cfgR, cfgW, err := os.Pipe()
 	if err != nil {
-		return initDied, "", nil, fmt.Errorf("sandbox: config pipe: %w", err)
+		return initDied, "", 0, nil, fmt.Errorf("sandbox: config pipe: %w", err)
 	}
 	statusR, statusW, err := os.Pipe()
 	if err != nil {
 		cfgR.Close()
 		cfgW.Close()
-		return initDied, "", nil, fmt.Errorf("sandbox: status pipe: %w", err)
+		return initDied, "", 0, nil, fmt.Errorf("sandbox: status pipe: %w", err)
 	}
 	cmd.Env = initEnv()
 	cmd.ExtraFiles = []*os.File{cfgR, statusW}
@@ -369,12 +544,12 @@ func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (init
 		cfgW.Close()
 		statusR.Close()
 		statusW.Close()
-		return initDied, "", nil, fmt.Errorf("sandbox: start: %w", err)
+		return initDied, "", 0, nil, fmt.Errorf("sandbox: start: %w", err)
 	}
 	// The child holds its own copies; close ours so EOF can reach us.
 	cfgR.Close()
 	statusW.Close()
-	ended := func(err error) (initOutcome, string, []byte, error) {
+	ended := func(err error) (initOutcome, string, syscall.Errno, []byte, error) {
 		cfgW.Close()
 		statusR.Close()
 		kill()
@@ -382,7 +557,7 @@ func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (init
 		if waitErr != nil {
 			err = fmt.Errorf("%w (init: %v)", err, waitErr)
 		}
-		return initDied, "", nil, err
+		return initDied, "", 0, nil, err
 	}
 	if started != nil {
 		if err := started(); err != nil {
@@ -412,7 +587,7 @@ func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (init
 		if waitErr != nil {
 			err = fmt.Errorf("%w (init: %v)", err, waitErr)
 		}
-		return initDied, "", nil, err
+		return initDied, "", 0, nil, err
 	}
 	encodeErr := <-encodeCh
 	if encodeErr != nil && !initUnread(encodeErr, status) {
@@ -423,15 +598,15 @@ func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (init
 		// reports as the death it is (startFailure).
 		return ended(fmt.Errorf("sandbox: write init config: %v", encodeErr))
 	}
-	outcome, reason := classifyStatus(status)
-	return outcome, reason, status, nil
+	outcome, reason, errno := classifyStatus(status)
+	return outcome, reason, errno, status, nil
 }
 
 // startInit launches the init (launchInit) and reads its outcome:
 // nil with the payload running, or the failure — the protocol's own,
 // or the init's as startFailure reads it, the init reaped.
 func startInit(ctx context.Context, tier Isolation, cmd *exec.Cmd, cfg any, started func() error, kill func()) error {
-	outcome, reason, status, err := launchInit(cmd, cfg, started, kill)
+	outcome, reason, errno, status, err := launchInit(cmd, cfg, started, kill)
 	if err != nil {
 		return err
 	}
@@ -441,7 +616,7 @@ func startInit(ctx context.Context, tier Isolation, cmd *exec.Cmd, cfg any, star
 	// Every other shape means the init has exited: reap it so Start's
 	// failure is the whole story.
 	waitErr := cmd.Wait()
-	return startFailure(tier, outcome, reason, status, ctx.Err(), waitErr)
+	return startFailure(tier, outcome, reason, errno, status, ctx.Err(), waitErr)
 }
 
 // exitStatusOf reads how a reaped process ended: a signal death with

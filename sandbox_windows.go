@@ -111,6 +111,15 @@ func resolveWorld(spec Spec, r row) (world, error) {
 		return world{}, err
 	}
 	w := world{cmd: t.hostCmd, workDir: t.hostWorkDir}
+	if spec.Root == "" && w.workDir != "" {
+		fi, err := os.Stat(w.workDir)
+		if err != nil {
+			return world{}, undeliverableCause(err, "workdir %s: %v", w.workDir, err)
+		}
+		if !fi.IsDir() {
+			return world{}, undeliverablef("workdir %s is not a directory", w.workDir)
+		}
+	}
 	if r.tier != OS {
 		return w, t.checkUnread()
 	}
@@ -178,7 +187,7 @@ func (s *windowsSandbox) Start(ctx context.Context) error {
 			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 				return fail(err)
 			case err != nil:
-				return fail(fmt.Errorf("%w: cannot grant %s to the container: %v", ErrUndeliverable, g.path, err))
+				return fail(undeliverableCause(err, "cannot grant %s to the container: %v", g.path, err))
 			default:
 				held = append(held, g)
 			}
@@ -345,18 +354,18 @@ func (s *windowsSandbox) create(w world, caps *securityCapabilities, env []strin
 	exeP, err := windows.UTF16PtrFromString(w.cmd)
 	if err != nil {
 		closeAll()
-		return pi, nil, fmt.Errorf("%w: exec: %v", ErrUndeliverable, err)
+		return pi, nil, undeliverableCause(err, "exec: %v", err)
 	}
 	cmdP, err := windows.UTF16PtrFromString(cmdline)
 	if err != nil {
 		closeAll()
-		return pi, nil, fmt.Errorf("%w: arguments: %v", ErrUndeliverable, err)
+		return pi, nil, undeliverableCause(err, "arguments: %v", err)
 	}
 	var dirP *uint16
 	if w.workDir != "" {
 		if dirP, err = windows.UTF16PtrFromString(w.workDir); err != nil {
 			closeAll()
-			return pi, nil, fmt.Errorf("%w: workdir: %v", ErrUndeliverable, err)
+			return pi, nil, undeliverableCause(err, "workdir: %v", err)
 		}
 	}
 	block, err := envBlock(env)
@@ -367,7 +376,7 @@ func (s *windowsSandbox) create(w world, caps *securityCapabilities, env []strin
 	flags := uint32(windows.CREATE_SUSPENDED | windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT)
 	if err := windows.CreateProcess(exeP, cmdP, nil, nil, true, flags, &block[0], dirP, &si.StartupInfo, &pi); err != nil {
 		closeAll()
-		return pi, nil, fmt.Errorf("%w: exec %s: %v", ErrUndeliverable, w.cmd, err)
+		return pi, nil, undeliverableCause(err, "exec %s: %v", w.cmd, err)
 	}
 	// The payload holds its own copies of the streams' handles; ours
 	// are closed, so that the copiers meet EOF when the run's last
@@ -460,11 +469,11 @@ func envBlock(env []string) ([]uint16, error) {
 	var block []uint16
 	for _, kv := range env {
 		if kv == "" {
-			return nil, fmt.Errorf("%w: empty environment entry", ErrUndeliverable)
+			return nil, undeliverablef("empty environment entry")
 		}
 		u, err := windows.UTF16FromString(kv)
 		if err != nil {
-			return nil, fmt.Errorf("%w: environment entry %q: %v", ErrUndeliverable, kv, err)
+			return nil, undeliverableCause(err, "environment entry %q: %v", kv, err)
 		}
 		block = append(block, u...)
 	}
@@ -558,7 +567,7 @@ func (s *windowsSandbox) Signal(sig os.Signal) error {
 		return errors.New("sandbox: not started")
 	}
 	if sig != os.Kill {
-		return fmt.Errorf("%w: this platform delivers no signal but os.Kill", ErrUndeliverable)
+		return undeliverablef("this platform delivers no signal but os.Kill")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -822,7 +831,7 @@ func deliveredWhole(ctx context.Context, process windows.Handle, grants []grante
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
-			return fmt.Errorf("%w: grant %s is not delivered whole: %v", ErrUndeliverable, g.path, err)
+			return undeliverableCause(err, "grant %s is not delivered whole: %v", g.path, err)
 		}
 	}
 	return nil

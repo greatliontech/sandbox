@@ -73,13 +73,13 @@ type jobBasicAccounting struct {
 // newBounds makes the run's Job with the limits stated.
 func newBounds(l Limits) (*bounds, error) {
 	if l.MemoryBytes > math.MaxUint32 && unsafe.Sizeof(uintptr(0)) == 4 {
-		return nil, fmt.Errorf("%w: a memory bound of %d bytes exceeds what this platform's word holds", ErrUndeliverable, l.MemoryBytes)
+		return nil, undeliverablef("a memory bound of %d bytes exceeds what this platform's word holds", l.MemoryBytes)
 	}
 	if err := checkCPUSeconds(l.CPUSeconds); err != nil {
 		return nil, err
 	}
 	if l.MaxProcs > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: MaxProcs %d exceeds maximum representable bound (%d)", ErrUndeliverable, l.MaxProcs, uint32(math.MaxUint32))
+		return nil, undeliverablef("MaxProcs %d exceeds maximum representable bound (%d)", l.MaxProcs, uint32(math.MaxUint32))
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {

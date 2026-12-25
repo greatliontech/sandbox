@@ -44,7 +44,7 @@ func minimalRow() row { return row{tier: Minimal} }
 // bare-execs).
 func (r row) refuses(spec Spec) error {
 	undeliverable := func(what string) error {
-		return fmt.Errorf("%w: the %s row %s", ErrUndeliverable, r.tier, what)
+		return undeliverablef("the %s row %s", r.tier, what)
 	}
 	if spec.Hostname != "" {
 		return undeliverable("presents no hostname")

@@ -74,21 +74,18 @@ const hostNameMax = 64
 // platform; the host's own otherwise — and a hostname within the
 // length a row could present.
 func checkSpelling(spec Spec) error {
-	undeliverable := func(format string, a ...any) error {
-		return fmt.Errorf("%w: "+format, append([]any{ErrUndeliverable}, a...)...)
-	}
 	abs := filepath.IsAbs
 	if spec.Root != "" {
 		abs = path.IsAbs
 	}
 	if !abs(spec.Exec) {
-		return undeliverable("exec %q is not an absolute path", spec.Exec)
+		return undeliverablef("exec %q is not an absolute path", spec.Exec)
 	}
 	if spec.WorkDir != "" && !abs(spec.WorkDir) {
-		return undeliverable("workdir %q is not an absolute path", spec.WorkDir)
+		return undeliverablef("workdir %q is not an absolute path", spec.WorkDir)
 	}
 	if len(spec.Hostname) > hostNameMax {
-		return undeliverable("hostname %q is longer than %d bytes", spec.Hostname, hostNameMax)
+		return undeliverablef("hostname %q is longer than %d bytes", spec.Hostname, hostNameMax)
 	}
 	return nil
 }
@@ -132,37 +129,34 @@ func resolveWorldTree(spec Spec, r row, checkEntry func(hostPath string) error) 
 // of the entrypoint, the working directory and the hostname, and the
 // row's own refusals, are the caller's, before this.
 func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, error) {
-	undeliverable := func(format string, a ...any) (treeWorld, error) {
-		return treeWorld{}, fmt.Errorf("%w: "+format, append([]any{ErrUndeliverable}, a...)...)
-	}
 	t := treeWorld{exec: spec.Exec, hostCmd: spec.Exec, hostWorkDir: spec.WorkDir, runtime: -1}
 	var root string
 	if spec.Root == "" {
 		if err := checkEntry(spec.Exec); err != nil {
-			return undeliverable("exec %s: %v", spec.Exec, err)
+			return treeWorld{}, undeliverableCause(err, "exec %s: %v", spec.Exec, err)
 		}
 	} else {
 		var err error
 		root, err = canonical(spec.Root)
 		if err != nil {
-			return undeliverable("root %s: %v", spec.Root, err)
+			return treeWorld{}, undeliverableCause(err, "root %s: %v", spec.Root, err)
 		}
 		fi, err := os.Stat(root)
 		if err != nil {
-			return undeliverable("root %s: %v", spec.Root, err)
+			return treeWorld{}, undeliverableCause(err, "root %s: %v", spec.Root, err)
 		}
 		if !fi.IsDir() {
-			return undeliverable("root %s is not a directory", spec.Root)
+			return treeWorld{}, undeliverablef("root %s is not a directory", spec.Root)
 		}
 		fi, resolved, err := resolveInTree(root, spec.Exec)
 		if err != nil {
-			return undeliverable("exec %s is not in the tree: %v", spec.Exec, err)
+			return treeWorld{}, undeliverableCause(err, "exec %s is not in the tree: %v", spec.Exec, err)
 		}
 		if fi.IsDir() {
-			return undeliverable("exec %s is a directory in the tree", spec.Exec)
+			return treeWorld{}, undeliverablef("exec %s is a directory in the tree", spec.Exec)
 		}
 		if err := checkEntry(filepath.Join(root, resolved)); err != nil {
-			return undeliverable("exec %s: %v", spec.Exec, err)
+			return treeWorld{}, undeliverableCause(err, "exec %s: %v", spec.Exec, err)
 		}
 		t.root = root
 		t.specRoot = spec.Root
@@ -176,10 +170,10 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 			// climb out of it by the join.
 			fi, wd, err := resolveInTree(root, spec.WorkDir)
 			if err != nil {
-				return undeliverable("workdir %s is not in the tree: %v", spec.WorkDir, err)
+				return treeWorld{}, undeliverableCause(err, "workdir %s is not in the tree: %v", spec.WorkDir, err)
 			}
 			if !fi.IsDir() {
-				return undeliverable("workdir %s is not a directory in the tree", spec.WorkDir)
+				return treeWorld{}, undeliverablef("workdir %s is not a directory in the tree", spec.WorkDir)
 			}
 			t.hostWorkDir = filepath.Join(root, wd)
 		}
@@ -213,7 +207,7 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 	if len(paths) > 0 {
 		var err error
 		if m, err = readMounts(); err != nil {
-			return undeliverable("the host's mounts: %v", err)
+			return treeWorld{}, undeliverableCause(err, "the host's mounts: %v", err)
 		}
 	}
 	hosts := map[string]named{}
@@ -223,17 +217,17 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 		}
 		e, unread, err := hostEntry(m, p.host, true)
 		if err != nil {
-			return undeliverable("%s %s: %v", p.what, p.path, err)
+			return treeWorld{}, undeliverableCause(err, "%s %s: %v", p.what, p.path, err)
 		}
 		if len(e) == 0 {
-			return undeliverable("%s %s: cannot be read", p.what, p.path)
+			return treeWorld{}, undeliverablef("%s %s: cannot be read", p.what, p.path)
 		}
 		hosts[p.path] = named{e, unread}
 	}
 	if root != "" && len(paths) > 0 {
 		tree, treeUnread, err := hostEntry(m, root, false)
 		if err != nil {
-			return undeliverable("root %s: %v", spec.Root, err)
+			return treeWorld{}, undeliverableCause(err, "root %s: %v", spec.Root, err)
 		}
 		t.specRoot = spec.Root
 		t.treeUnread = treeUnread
@@ -244,11 +238,11 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 			}
 			switch rel, via := h.entry.judge(tree); rel {
 			case sameEntry:
-				return undeliverable("%s %s is the tree %s%s", p.what, p.path, spec.Root, via)
+				return treeWorld{}, undeliverablef("%s %s is the tree %s%s", p.what, p.path, spec.Root, via)
 			case withinEntry:
-				return undeliverable("%s %s lies within the tree %s%s", p.what, p.path, spec.Root, via)
+				return treeWorld{}, undeliverablef("%s %s lies within the tree %s%s", p.what, p.path, spec.Root, via)
 			case holdsEntry:
-				return undeliverable("%s %s holds the tree %s%s", p.what, p.path, spec.Root, via)
+				return treeWorld{}, undeliverablef("%s %s holds the tree %s%s", p.what, p.path, spec.Root, via)
 			}
 		}
 	}
@@ -268,10 +262,10 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 		}
 		fi, err := os.Stat(spec.RuntimeDir)
 		if err != nil {
-			return undeliverable("runtime dir %s: %v", spec.RuntimeDir, err)
+			return treeWorld{}, undeliverableCause(err, "runtime dir %s: %v", spec.RuntimeDir, err)
 		}
 		if !fi.IsDir() {
-			return undeliverable("runtime dir %s is not a directory", spec.RuntimeDir)
+			return treeWorld{}, undeliverablef("runtime dir %s is not a directory", spec.RuntimeDir)
 		}
 		t.runtime = len(binds)
 		binds = append(binds, b)
@@ -295,13 +289,13 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 		p := placed{bind: b}
 		var ok bool
 		if p.source, ok = hosts[b.Source]; !ok {
-			return undeliverable("%s %s: cannot be read", what, b.Source)
+			return treeWorld{}, undeliverablef("%s %s: cannot be read", what, b.Source)
 		}
 		p.target = p.source
 		if root != "" && grantsLandInTree {
 			e, unread, err := hostEntry(m, b.Target, true)
 			if err != nil {
-				return undeliverable("%s %s: %v", what, b.Source, err)
+				return treeWorld{}, undeliverableCause(err, "%s %s: %v", what, b.Source, err)
 			}
 			p.target = named{e, unread}
 		}
@@ -310,10 +304,10 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 	for i, a := range placements {
 		for _, b := range placements[i+1:] {
 			if rel, via := a.source.entry.judge(b.source.entry); rel != apart {
-				return undeliverable("grants %s and %s overlap%s", a.bind.Source, b.bind.Source, via)
+				return treeWorld{}, undeliverablef("grants %s and %s overlap%s", a.bind.Source, b.bind.Source, via)
 			}
 			if rel, via := a.target.entry.judge(b.target.entry); rel != apart {
-				return undeliverable("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
+				return treeWorld{}, undeliverablef("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
 			}
 		}
 	}
@@ -345,10 +339,10 @@ func (t treeWorld) checkUnread() error {
 	if t.root != "" {
 		for i, b := range t.binds {
 			if i < len(t.sources) && len(t.sources[i].unread) > 0 {
-				return fmt.Errorf("%w: %s %s: its spelling %s, so what it names is not judged against the tree", ErrUndeliverable, what(i), b.Source, t.sources[i].unread[0])
+				return undeliverablef("%s %s: its spelling %s, so what it names is not judged against the tree", what(i), b.Source, t.sources[i].unread[0])
 			}
 			if len(t.treeUnread) > 0 {
-				return fmt.Errorf("%w: root %s: its spelling %s, so %s %s is not judged against it", ErrUndeliverable, t.specRoot, t.treeUnread[0], what(i), b.Source)
+				return undeliverablef("root %s: its spelling %s, so %s %s is not judged against it", t.specRoot, t.treeUnread[0], what(i), b.Source)
 			}
 		}
 	}
@@ -377,17 +371,17 @@ func (t treeWorld) checkUnread() error {
 				{j, i, dstJ},
 			} {
 				if len(n.where.unread) > 0 {
-					return fmt.Errorf("%w: %s %s: its spelling %s, so what it names is not judged against %s %s", ErrUndeliverable, what(n.own), t.binds[n.own].Source, n.where.unread[0], what(n.other), t.binds[n.other].Source)
+					return undeliverablef("%s %s: its spelling %s, so what it names is not judged against %s %s", what(n.own), t.binds[n.own].Source, n.where.unread[0], what(n.other), t.binds[n.other].Source)
 				}
 			}
 		}
 	}
 	for i, b := range t.binds {
 		if i < len(t.sources) && len(t.sources[i].unread) > 0 {
-			return fmt.Errorf("%w: %s %s: its spelling %s, so what it names is not judged", ErrUndeliverable, what(i), b.Source, t.sources[i].unread[0])
+			return undeliverablef("%s %s: its spelling %s, so what it names is not judged", what(i), b.Source, t.sources[i].unread[0])
 		}
 		if i < len(t.targets) && len(t.targets[i].unread) > 0 {
-			return fmt.Errorf("%w: %s %s: its spelling %s, so what it names in the tree is not judged", ErrUndeliverable, what(i), b.Source, t.targets[i].unread[0])
+			return undeliverablef("%s %s: its spelling %s, so what it names in the tree is not judged", what(i), b.Source, t.targets[i].unread[0])
 		}
 	}
 	return nil
@@ -411,7 +405,7 @@ func resolveSubstrateDevices(m *mounts, devices []string, ignoreMissing bool) ([
 			if ignoreMissing && errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return nil, nil, fmt.Errorf("%w: substrate device %s: %v", ErrUndeliverable, p, err)
+			return nil, nil, undeliverableCause(err, "substrate device %s: %v", p, err)
 		}
 		devPaths = append(devPaths, devCanon{stated: p, canon: cp})
 	}
@@ -421,14 +415,14 @@ func resolveSubstrateDevices(m *mounts, devices []string, ignoreMissing bool) ([
 	if m == nil {
 		var err error
 		if m, err = readMounts(); err != nil {
-			return nil, nil, fmt.Errorf("%w: the host's mounts: %v", ErrUndeliverable, err)
+			return nil, nil, undeliverableCause(err, "the host's mounts: %v", err)
 		}
 	}
 	devs := make([]subDev, 0, len(devPaths))
 	for _, d := range devPaths {
 		e, devUnread, err := hostEntry(m, d.canon, false)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: substrate device %s: %v", ErrUndeliverable, d.stated, err)
+			return nil, nil, undeliverableCause(err, "substrate device %s: %v", d.stated, err)
 		}
 		devs = append(devs, subDev{path: d.stated, ent: e, unread: devUnread})
 	}
@@ -451,20 +445,20 @@ func (t treeWorld) checkSubstrateRoot(specRoot, substrate string, devices []stri
 	}
 	rootEnt, rootUnread, err := hostEntry(m, t.root, true)
 	if err != nil {
-		return nil, fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
+		return nil, undeliverableCause(err, "root %s: %v", specRoot, err)
 	}
 	for _, d := range devs {
 		if rel, via := rootEnt.judge(d.ent); rel != apart {
-			return nil, fmt.Errorf("%w: root %s overlaps %s %s%s", ErrUndeliverable, specRoot, substrate, d.path, via)
+			return nil, undeliverablef("root %s overlaps %s %s%s", specRoot, substrate, d.path, via)
 		}
 	}
 	for _, d := range devs {
 		if len(d.unread) > 0 {
-			return fmt.Errorf("%w: substrate device %s: its spelling %s, so root %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], specRoot), nil
+			return undeliverablef("substrate device %s: its spelling %s, so root %s is not judged against it", d.path, d.unread[0], specRoot), nil
 		}
 	}
 	if len(rootUnread) > 0 {
-		return fmt.Errorf("%w: root %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, specRoot, rootUnread[0], substrate), nil
+		return undeliverablef("root %s: its spelling %s, so what it names is not judged against %s", specRoot, rootUnread[0], substrate), nil
 	}
 	return nil, nil
 }
@@ -508,11 +502,11 @@ func (t treeWorld) judgeSubstrateDevices(substrate string, devices []string, rea
 		b := t.binds[i]
 		cp, err := canonical(b.hostSource())
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
+			return nil, undeliverableCause(err, "%s: %v", b.Source, err)
 		}
 		e, unread, err := hostEntry(m, cp, true)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
+			return nil, undeliverableCause(err, "%s: %v", b.Source, err)
 		}
 		srcs[k] = named{entry: e, unread: unread}
 	}
@@ -520,7 +514,7 @@ func (t treeWorld) judgeSubstrateDevices(substrate string, devices []string, rea
 		b := t.binds[i]
 		for _, d := range devs {
 			if rel, via := srcs[k].entry.judge(d.ent); rel != apart {
-				return nil, fmt.Errorf("%w: %s%s overlaps %s %s%s", ErrUndeliverable, prefix, b.Source, substrate, d.path, via)
+				return nil, undeliverablef("%s%s overlaps %s %s%s", prefix, b.Source, substrate, d.path, via)
 			}
 		}
 	}
@@ -528,11 +522,11 @@ func (t treeWorld) judgeSubstrateDevices(substrate string, devices []string, rea
 		b := t.binds[i]
 		for _, d := range devs {
 			if len(d.unread) > 0 {
-				return fmt.Errorf("%w: substrate device %s: its spelling %s, so %s is not judged against it", ErrUndeliverable, d.path, d.unread[0], b.Source), nil
+				return undeliverablef("substrate device %s: its spelling %s, so %s is not judged against it", d.path, d.unread[0], b.Source), nil
 			}
 		}
 		if len(srcs[k].unread) > 0 {
-			return fmt.Errorf("%w: %s: its spelling %s, so what it names is not judged against %s", ErrUndeliverable, b.Source, srcs[k].unread[0], substrate), nil
+			return undeliverablef("%s: its spelling %s, so what it names is not judged against %s", b.Source, srcs[k].unread[0], substrate), nil
 		}
 	}
 	return nil, nil
@@ -771,11 +765,11 @@ func (e entry) judge(o entry) (relation, string) {
 // resolveGrant validates one stated path and computes its bind.
 func resolveGrant(root, p, what string) (bind, error) {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
-		return bind{}, fmt.Errorf("%w: %s %q is not a clean absolute path", ErrUndeliverable, what, p)
+		return bind{}, undeliverablef("%s %q is not a clean absolute path", what, p)
 	}
 	hostFI, err := os.Stat(p)
 	if err != nil {
-		return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
+		return bind{}, undeliverableCause(err, "%s %s: %v", what, p, err)
 	}
 	// A file granted under a Root with another name on the host could
 	// be the tree's own file under that name — a hard link into the
@@ -783,15 +777,15 @@ func resolveGrant(root, p, what string) (bind, error) {
 	if root != "" && !hostFI.IsDir() {
 		n, err := fileLinks(p)
 		if err != nil {
-			return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
+			return bind{}, undeliverableCause(err, "%s %s: %v", what, p, err)
 		}
 		if n > 1 {
-			return bind{}, fmt.Errorf("%w: %s %s has %d names on the host; a file granted under a Root has one", ErrUndeliverable, what, p, n)
+			return bind{}, undeliverablef("%s %s has %d names on the host; a file granted under a Root has one", what, p, n)
 		}
 	}
 	host, err := canonical(p)
 	if err != nil {
-		return bind{}, fmt.Errorf("%w: %s %s: %v", ErrUndeliverable, what, p, err)
+		return bind{}, undeliverableCause(err, "%s %s: %v", what, p, err)
 	}
 	if root == "" || !grantsLandInTree {
 		// A grant lands at its host path: canonical, where the mount
@@ -808,13 +802,13 @@ func resolveGrant(root, p, what string) (bind, error) {
 		dir = filepath.Join(dir, seg)
 		fi, err := os.Lstat(dir)
 		if err != nil {
-			return bind{}, fmt.Errorf("%w: %s %s has no target in the tree: %v", ErrUndeliverable, what, p, err)
+			return bind{}, undeliverableCause(err, "%s %s has no target in the tree: %v", what, p, err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return bind{}, fmt.Errorf("%w: %s %s passes through a symlink in the tree (%s)", ErrUndeliverable, what, p, strings.TrimPrefix(dir, root))
+			return bind{}, undeliverablef("%s %s passes through a symlink in the tree (%s)", what, p, strings.TrimPrefix(dir, root))
 		}
 		if dir == filepath.Join(root, p) && fi.IsDir() != hostFI.IsDir() {
-			return bind{}, fmt.Errorf("%w: %s %s is a %s on the host but a %s in the tree", ErrUndeliverable, what, p, kind(hostFI.IsDir()), kind(fi.IsDir()))
+			return bind{}, undeliverablef("%s %s is a %s on the host but a %s in the tree", what, p, kind(hostFI.IsDir()), kind(fi.IsDir()))
 		}
 	}
 	return bind{Source: p, Host: host, Target: filepath.Join(root, p)}, nil

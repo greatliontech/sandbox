@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -312,8 +313,50 @@ func (e *TierError) Unwrap() error { return ErrWeakerThanRequired }
 // delivered on this host at all — a grant with no target in the tree,
 // a Root that is not a directory — as distinct from
 // ErrWeakerThanRequired: "this host cannot do what you asked" rather
-// than "this host cannot do it strongly enough".
+// than "this host cannot do it strongly enough". Where the host kernel
+// refused delivery with a platform syscall.Errno (such as ETXTBSY,
+// ENOENT, EACCES, or E2BIG), Start's refusal matches both
+// ErrUndeliverable and that syscall.Errno via errors.Is and errors.As.
 const ErrUndeliverable Error = "sandbox: intent cannot be delivered on this host"
+
+type undeliverableError struct {
+	reason string
+	errno  syscall.Errno
+}
+
+func (e *undeliverableError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return string(ErrUndeliverable) + ": " + e.reason
+}
+
+func (e *undeliverableError) Unwrap() error {
+	if e == nil || e.errno == 0 {
+		return nil
+	}
+	return e.errno
+}
+
+func (e *undeliverableError) Is(target error) bool {
+	return e != nil && target == ErrUndeliverable
+}
+
+func newUndeliverableError(reason string, errno syscall.Errno) error {
+	return &undeliverableError{reason: reason, errno: errno}
+}
+
+func undeliverablef(format string, args ...any) error {
+	return newUndeliverableError(fmt.Sprintf(format, args...), 0)
+}
+
+func undeliverableCause(cause error, format string, args ...any) error {
+	var errno syscall.Errno
+	if cause != nil {
+		_ = errors.As(cause, &errno)
+	}
+	return newUndeliverableError(fmt.Sprintf(format, args...), errno)
+}
 
 // KillExitCode is the exit code (128 + 9) reported for a SIGKILL death
 // on Unix and used on Windows when sandbox terminates a run through

@@ -41,7 +41,11 @@ independent by design.
   (`ErrUndeliverable`), distinguishable from a tier refusal
   (`ErrWeakerThanRequired`): "this host cannot do what you asked" and
   "this host cannot do it strongly enough" call for different caller
-  responses.
+  responses. Where the host kernel refused delivery with a platform
+  `syscall.Errno` (such as `ETXTBSY`, `ENOENT`, `EACCES`, or `E2BIG`
+  during world resolution, working-directory entry, or `exec`),
+  `Start`'s refusal preserves that `syscall.Errno` for `errors.Is` and
+  `errors.As` alongside `ErrUndeliverable`.
 - **Rows are selected by probes, then applied whole.** Before exec, the
   backend selects the highest ladder row this host's probed facts
   satisfy — user-namespace availability, Landlock ABI, profile

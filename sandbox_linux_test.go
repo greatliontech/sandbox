@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/greatliontech/sandbox/internal/nslinux"
+	"github.com/greatliontech/sandbox/internal/rlimit"
 	"github.com/greatliontech/sandbox/internal/testdemand"
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
@@ -2466,9 +2468,15 @@ func TestMemoryBoundRlimitsRefusesAllocation(t *testing.T) {
 		}
 	}
 	var out bytes.Buffer
+	largeEnv := make([]string, 0, 200)
+	pad := strings.Repeat("x", 160)
+	for i := range 200 {
+		largeEnv = append(largeEnv, fmt.Sprintf("SANDBOX_RLIMIT_PAD_%03d=%s", i, pad))
+	}
 	sb, err := New(Spec{
 		Exec:   "/bin/sh",
 		Args:   []string{"-c", "echo started; dd if=/dev/zero of=/dev/null bs=64M count=1 2>&1 && echo allocated"},
+		Env:    largeEnv,
 		Limits: Limits{MemoryBytes: 32 << 20},
 		Stdout: &out,
 		Stderr: &out,
@@ -2745,10 +2753,216 @@ func TestSelectBounds(t *testing.T) {
 	if len(early) != 1 || early[0] != unix.RLIMIT_CPU {
 		t.Fatalf("early rlimits = %v, want CPU alone", early)
 	}
-	// The address-space and process-count bounds land last: the init's
-	// runtime must not outgrow them before exec.
-	if len(b.late) != 2 || b.late[0].Resource != unix.RLIMIT_AS || b.late[0].Cur != 1<<20 || b.late[1].Resource != unix.RLIMIT_NPROC || b.late[1].Cur != 3 {
-		t.Fatalf("late rlimits = %+v, want AS 1 MiB then NPROC 3", b.late)
+	// The process-count and address-space bounds land last, with
+	// RLIMIT_AS final so no subsequent late setrlimit runs under a
+	// lowered address-space cap.
+	if len(b.late) != 2 || b.late[0].Resource != unix.RLIMIT_NPROC || b.late[0].Cur != 3 || b.late[1].Resource != unix.RLIMIT_AS || b.late[1].Cur != 1<<20 {
+		t.Fatalf("late rlimits = %+v, want NPROC 3 then AS 1 MiB", b.late)
+	}
+}
+
+func TestLateRlimitFailureUnderSmallMemoryBoundPreservesEPERM(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("CAP_SYS_RESOURCE may permit raising hard RLIMIT_NPROC")
+	}
+	var curNproc syscall.Rlimit
+	if err := syscall.Getrlimit(unix.RLIMIT_NPROC, &curNproc); err != nil {
+		t.Fatalf("getrlimit NPROC: %v", err)
+	}
+	if curNproc.Max == ^uint64(0) {
+		t.Skip("RLIMIT_NPROC hard limit is RLIM_INFINITY")
+	}
+	if cgroupPlacement(t) {
+		prev := setMemoryMax
+		setMemoryMax = func(c *nslinux.Cgroup, bytes uint64) error {
+			return fmt.Errorf("%w: forced rlimit fallback", nslinux.ErrSwapUnaccounted)
+		}
+		t.Cleanup(func() { setMemoryMax = prev })
+		// Ensure swapPossible returns true even if the host has an empty /proc/swaps.
+		if data, err := os.ReadFile("/proc/swaps"); err != nil || len(data) == 0 {
+			t.Skip("no /proc/swaps to force swap-unaccounted rlimit fallback")
+		}
+	}
+	largeEnv := make([]string, 0, 200)
+	pad := strings.Repeat("y", 160)
+	for i := range 200 {
+		largeEnv = append(largeEnv, fmt.Sprintf("SANDBOX_LATE_PAD_%03d=%s", i, pad))
+	}
+	var out bytes.Buffer
+	sb, err := New(Spec{
+		Exec:    "/bin/true",
+		Env:     largeEnv,
+		MinTier: Minimal,
+		Network: true,
+		Limits: Limits{
+			MemoryBytes: 4096,
+			MaxProcs:    curNproc.Max + 1,
+		},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = sb.Start(context.Background())
+	var gotErrno syscall.Errno
+	if !errors.Is(err, ErrUndeliverable) || !errors.Is(err, syscall.EPERM) || !errors.As(err, &gotErrno) || gotErrno != syscall.EPERM {
+		t.Fatalf("Start = %v (errno=%v, out=%q), want ErrUndeliverable + syscall.EPERM", err, gotErrno, out.String())
+	}
+
+	// Also exercise both post-RLIMIT_AS failure paths inside execPayload while
+	// RLIMIT_AS = 4096 is ALREADY active in the kernel (SetRaw failing after
+	// RLIMIT_AS, and execPrepared failing with ETXTBSY under RLIMIT_AS = 4096).
+	status := runInitProtocol(t, initConfig{
+		initCommon: initCommon{
+			Row: Minimal.String(),
+			Cmd: "/bin/true",
+			Env: largeEnv,
+		},
+		LateRlimits: []rlimit.Limit{
+			{Resource: unix.RLIMIT_AS, Cur: 4096, Max: 4096},
+			{Resource: unix.RLIMIT_NPROC, Cur: curNproc.Max + 1, Max: curNproc.Max + 1},
+		},
+	}, sysProcAttr(minimalRow(), true))
+	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || errno != syscall.EPERM || !strings.Contains(reason, "bound:") {
+		t.Fatalf("SetRaw failure after RLIMIT_AS=4096: outcome=%v reason=%q errno=%v (raw=%q)", outcome, reason, errno, status)
+	}
+
+	busyBin := filepath.Join(t.TempDir(), "busy-under-rlimit-as")
+	trueBytes, err := os.ReadFile("/bin/true")
+	if err != nil {
+		t.Skipf("reading /bin/true: %v", err)
+	}
+	if err := os.WriteFile(busyBin, trueBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wf, err := os.OpenFile(busyBin, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wf.Close()
+	status = runInitProtocol(t, initConfig{
+		initCommon: initCommon{
+			Row: Minimal.String(),
+			Cmd: busyBin,
+			Env: largeEnv,
+		},
+		LateRlimits: []rlimit.Limit{
+			{Resource: unix.RLIMIT_AS, Cur: 4096, Max: 4096},
+		},
+	}, sysProcAttr(minimalRow(), true))
+	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || errno != syscall.ETXTBSY || !strings.Contains(reason, "exec ") {
+		t.Fatalf("execPrepared ETXTBSY under RLIMIT_AS=4096: outcome=%v reason=%q errno=%v (raw=%q)", outcome, reason, errno, status)
+	}
+}
+
+func TestCgroupMaxProcsOneAcrossMinimalAndDefaultRows(t *testing.T) {
+	requireCgroups(t)
+	if _, err := os.Stat("/bin/true"); err != nil {
+		t.Skip("no /bin/true")
+	}
+	// Use a ~1.6 MiB environment (within Linux's 2 MiB ARG_MAX) so
+	// readInitConfig + prepareExec cross Go's ~4 MiB initial GC heap trigger
+	// even in non-race builds before execPayload writes pids.max = 1.
+	largeEnv := make([]string, 0, 1650)
+	pad := strings.Repeat("z", 960)
+	for i := range 1650 {
+		largeEnv = append(largeEnv, fmt.Sprintf("SANDBOX_PIDS1_PAD_%04d=%s", i, pad))
+	}
+
+	// Default row (Strong or OS) with MaxProcs: 1.
+	sb, err := New(Spec{
+		Exec:    "/bin/true",
+		Env:     largeEnv,
+		Network: true,
+		Limits:  Limits{MaxProcs: 1},
+	})
+	if err != nil {
+		t.Fatalf("default New: %v", err)
+	}
+	startOrSkip(t, sb)
+	if es, err := sb.Wait(); err != nil || es.Code != 0 {
+		t.Fatalf("default Wait(MaxProcs=1): %+v %v", es, err)
+	}
+	if st, err := sb.Stats(); err != nil || st.Accounting != AccountingCgroups || st.ForksRefused != 0 || st.ProcessKills != 0 {
+		t.Fatalf("default Stats(MaxProcs=1): %+v %v, want AccountingCgroups with 0 ForksRefused and 0 ProcessKills", st, err)
+	}
+
+	// Forced Minimal row with cgroup delegation active and MaxProcs: 1 (previously
+	// triggered startTemplateThread / GC mark worker clone(CLONE_THREAD) EAGAIN after pids.max=1).
+	withHost(t, hostFacts{
+		namespaces: errors.New("clone: forced minimal"),
+		landlock:   errors.New("landlock: forced minimal"),
+	})
+	minSB, err := New(Spec{
+		Exec:    "/bin/true",
+		Env:     largeEnv,
+		MinTier: Minimal,
+		Network: true,
+		Limits:  Limits{MaxProcs: 1},
+	})
+	if err != nil {
+		t.Fatalf("minimal New: %v", err)
+	}
+	if err := minSB.Start(context.Background()); err != nil {
+		t.Fatalf("minimal Start(MaxProcs=1): %v", err)
+	}
+	if es, err := minSB.Wait(); err != nil || es.Code != 0 {
+		t.Fatalf("minimal Wait(MaxProcs=1): %+v %v", es, err)
+	}
+	if minSB.Tier() != Minimal {
+		t.Fatalf("minimal Tier = %v, want Minimal", minSB.Tier())
+	}
+	if st, err := minSB.Stats(); err != nil || st.Accounting != AccountingCgroups || st.ForksRefused != 0 || st.ProcessKills != 0 {
+		t.Fatalf("minimal Stats(MaxProcs=1): %+v %v, want AccountingCgroups with 0 ForksRefused and 0 ProcessKills", st, err)
+	}
+}
+
+const softNofileHelperEnv = "SANDBOX_TEST_SOFT_NOFILE_HELPER"
+
+func TestInheritedSoftNofileRestoredWhenMaxFilesUnset(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	if os.Getenv(softNofileHelperEnv) == "1" {
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:    "/bin/sh",
+			Args:    []string{"-c", "ulimit -Sn"},
+			MinTier: Minimal,
+			Network: true,
+			Limits:  Limits{CPUSeconds: 10},
+			Stdout:  &out,
+			Stderr:  &out,
+		})
+		if err != nil {
+			t.Fatalf("helper New: %v", err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("helper Start: %v", err)
+		}
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("helper Wait: %+v %v (out=%q)", es, err, out.String())
+		}
+		if got := strings.TrimSpace(out.String()); got != "128" {
+			t.Fatalf("payload soft RLIMIT_NOFILE = %q, want 128 (inherited pre-Go soft limit)", got)
+		}
+		return
+	}
+	var orig syscall.Rlimit
+	if err := syscall.Getrlimit(unix.RLIMIT_NOFILE, &orig); err != nil {
+		t.Fatalf("getrlimit NOFILE: %v", err)
+	}
+	if orig.Max < 256 {
+		t.Skipf("RLIMIT_NOFILE hard limit %d < 256", orig.Max)
+	}
+	// Spawn a shell that lowers soft RLIMIT_NOFILE to 128 while keeping hard >= 256,
+	// then execs this Go test binary so Go's syscall.init() raises soft to Max-1
+	// and stashes 128 in origRlimitNofile.
+	cmd := exec.Command("/bin/sh", "-c", `ulimit -Sn 128 && exec "$1" -test.run '^TestInheritedSoftNofileRestoredWhenMaxFilesUnset$'`, "sh", must(os.Executable()))
+	cmd.Env = append(os.Environ(), softNofileHelperEnv+"=1")
+	if combined, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sub-helper failed: %v\n%s", err, combined)
 	}
 }
 
@@ -3147,31 +3361,175 @@ func TestStartFailureClasses(t *testing.T) {
 	cases := []struct {
 		outcome initOutcome
 		reason  string
+		errno   syscall.Errno
 		ctxErr  error
-		is      error
+		is      []error
 		isNot   []error
 		text    string
 	}{
-		{initRefused, "chdir /x: no such file", nil, ErrUndeliverable, []error{ErrWeakerThanRequired}, "chdir /x"},
-		{initApplyFailed, "bind /a -> /b: no such file", nil, nil, []error{ErrUndeliverable, ErrWeakerThanRequired}, "the strong row failed to apply on this host: bind /a -> /b"},
-		{initDied, "", ctxErr, ctxErr, []error{ErrUndeliverable}, "ended before exec"},
-		{initDied, "", nil, nil, []error{ErrUndeliverable}, "must not act under " + envInit},
-		{initGarbled, "", nil, nil, []error{ErrUndeliverable}, "unreadable init status"},
+		{initRefused, "chdir /x: no such file", 0, nil, []error{ErrUndeliverable}, []error{ErrWeakerThanRequired, fs.ErrNotExist}, "chdir /x"},
+		{initRefused, "exec /x: no such file", syscall.ENOENT, nil, []error{ErrUndeliverable, fs.ErrNotExist}, []error{ErrWeakerThanRequired, fs.ErrPermission}, "exec /x: no such file"},
+		{initRefused, "exec /x: permission denied", syscall.EACCES, nil, []error{ErrUndeliverable, fs.ErrPermission}, []error{ErrWeakerThanRequired, fs.ErrNotExist}, "exec /x: permission denied"},
+		{initRefused, "exec /x: text file busy", syscall.ETXTBSY, nil, []error{ErrUndeliverable}, []error{ErrWeakerThanRequired, syscall.ENOENT}, "exec /x: text file busy"},
+		{initApplyFailed, "pivot /x: invalid", 0, nil, nil, []error{ErrUndeliverable, ErrWeakerThanRequired, fs.ErrNotExist}, "the strong row failed to apply on this host: pivot /x"},
+		{initApplyFailed, "bind /a -> /b: no such file", syscall.ENOENT, nil, []error{syscall.ENOENT, fs.ErrNotExist}, []error{ErrUndeliverable, ErrWeakerThanRequired}, "the strong row failed to apply on this host: bind /a -> /b"},
+		{initDied, "", 0, ctxErr, []error{ctxErr}, []error{ErrUndeliverable}, "ended before exec"},
+		{initDied, "", 0, nil, nil, []error{ErrUndeliverable}, "must not act under " + envInit},
+		{initGarbled, "", 0, nil, nil, []error{ErrUndeliverable}, "unreadable init status"},
 	}
 	for _, c := range cases {
-		err := startFailure(strongRow().tier, c.outcome, c.reason, []byte("junk"), c.ctxErr, errors.New("exit status 127"))
-		if c.is != nil && !errors.Is(err, c.is) {
-			t.Errorf("%v: %v is not %v", c.outcome, err, c.is)
+		err := startFailure(strongRow().tier, c.outcome, c.reason, c.errno, []byte("junk"), c.ctxErr, errors.New("exit status 127"))
+		for _, wantIs := range c.is {
+			if !errors.Is(err, wantIs) {
+				t.Errorf("%v (%q): %v is not %v", c.outcome, c.reason, err, wantIs)
+			}
+		}
+		if c.errno != 0 {
+			var gotErrno syscall.Errno
+			if !errors.Is(err, c.errno) || !errors.As(err, &gotErrno) || gotErrno != c.errno || errors.Unwrap(err) != c.errno {
+				t.Errorf("%v (%q): %v did not preserve errno %v via Is/As/Unwrap (got %v, unwrap=%v)", c.outcome, c.reason, err, c.errno, gotErrno, errors.Unwrap(err))
+			}
+		} else {
+			if errors.Is(err, syscall.Errno(0)) {
+				t.Errorf("%v (%q): zero-errno error matched syscall.Errno(0)", c.outcome, c.reason)
+			}
+			gotErrno := syscall.EINVAL
+			if errors.As(err, &gotErrno) || gotErrno != syscall.EINVAL {
+				t.Errorf("%v (%q): zero-errno error matched errors.As (got %v)", c.outcome, c.reason, gotErrno)
+			}
+			if (c.outcome == initRefused || c.outcome == initApplyFailed) && errors.Unwrap(err) != nil {
+				t.Errorf("%v (%q): zero-errno error Unwrap() = %v, want nil", c.outcome, c.reason, errors.Unwrap(err))
+			}
 		}
 		for _, not := range c.isNot {
 			if errors.Is(err, not) {
-				t.Errorf("%v: %v is %v", c.outcome, err, not)
+				t.Errorf("%v (%q): %v is %v", c.outcome, c.reason, err, not)
 			}
 		}
 		if !strings.Contains(err.Error(), c.text) {
-			t.Errorf("%v: %q lacks %q", c.outcome, err, c.text)
+			t.Errorf("%v (%q): %q lacks %q", c.outcome, c.reason, err, c.text)
 		}
 	}
+
+	var nilUndeliv *undeliverableError
+	if nilUndeliv.Error() != "" || nilUndeliv.Unwrap() != nil || nilUndeliv.Is(ErrUndeliverable) {
+		t.Fatalf("nil *undeliverableError methods must be zero-safe")
+	}
+	timedOutUndeliv := newUndeliverableError("timed out", syscall.ETIMEDOUT)
+	var timeoutTarget interface{ Timeout() bool }
+	if !errors.As(timedOutUndeliv, &timeoutTarget) || !timeoutTarget.Timeout() {
+		t.Fatalf("undeliverableError with ETIMEDOUT did not satisfy Timeout() interface via errors.As")
+	}
+	var nilApply *applyFailedError
+	if nilApply.Error() != "" || nilApply.Unwrap() != nil {
+		t.Fatalf("nil *applyFailedError methods must be zero-safe")
+	}
+
+	wrappedCause := undeliverableCause(&os.PathError{Op: "open", Path: "/x", Err: syscall.ENOENT}, "exec /x: %s", "missing")
+	var causeErrno syscall.Errno
+	if !errors.Is(wrappedCause, ErrUndeliverable) || !errors.Is(wrappedCause, fs.ErrNotExist) || !errors.As(wrappedCause, &causeErrno) || causeErrno != syscall.ENOENT {
+		t.Fatalf("undeliverableCause(PathError) = %v (errno=%v), want ErrUndeliverable + fs.ErrNotExist + ENOENT", wrappedCause, causeErrno)
+	}
+	for _, noErrno := range []error{undeliverableCause(errors.New("plain"), "plain"), undeliverableCause(nil, "nil")} {
+		got := syscall.EINVAL
+		if !errors.Is(noErrno, ErrUndeliverable) || errors.Is(noErrno, syscall.Errno(0)) || errors.As(noErrno, &got) || got != syscall.EINVAL {
+			t.Fatalf("undeliverableCause without errno = %v (got=%v)", noErrno, got)
+		}
+	}
+}
+
+func TestStartRefusalPreservesErrnoAcrossRows(t *testing.T) {
+	requireTree(t)
+	worldBin := filepath.Join(worldTree, "world")
+	missingHostExec := filepath.Join(t.TempDir(), "missing-exec")
+	missingHostWD := filepath.Join(t.TempDir(), "missing-workdir")
+
+	assertNotExist := func(t *testing.T, label string, spec Spec) {
+		t.Helper()
+		sb, err := New(spec)
+		if err != nil {
+			t.Fatalf("%s: New: %v", label, err)
+		}
+		err = sb.Start(t.Context())
+		if err == nil {
+			_ = sb.Destroy()
+			t.Fatalf("%s: Start succeeded, want ErrUndeliverable + ENOENT", label)
+		}
+		var gotErrno syscall.Errno
+		if !errors.Is(err, ErrUndeliverable) || !errors.Is(err, syscall.ENOENT) || !errors.Is(err, fs.ErrNotExist) || !errors.As(err, &gotErrno) || gotErrno != syscall.ENOENT {
+			t.Fatalf("%s: Start = %v (errno=%v), want ErrUndeliverable + syscall.ENOENT + fs.ErrNotExist", label, err, gotErrno)
+		}
+	}
+
+	t.Run("strong", func(t *testing.T) {
+		requireUserns(t)
+		withHost(t, hostFacts{})
+		tree := worldFixture(t)
+		assertNotExist(t, "root/missing-exec", Spec{Root: tree, Exec: "/missing-exec"})
+		assertNotExist(t, "root/missing-workdir", Spec{Root: tree, Exec: "/world", WorkDir: "/missing-workdir"})
+		assertNotExist(t, "host/missing-exec", Spec{Exec: missingHostExec})
+		assertNotExist(t, "host/missing-workdir", Spec{Exec: worldBin, WorkDir: missingHostWD})
+	})
+
+	t.Run("os", func(t *testing.T) {
+		osHost(t)
+		tree := worldFixture(t)
+		assertNotExist(t, "root/missing-exec", Spec{Root: tree, Exec: "/missing-exec"})
+		assertNotExist(t, "root/missing-workdir", Spec{Root: tree, Exec: "/world", WorkDir: "/missing-workdir"})
+		assertNotExist(t, "host/missing-exec", Spec{Exec: missingHostExec})
+		assertNotExist(t, "host/missing-workdir", Spec{Exec: worldBin, WorkDir: missingHostWD})
+
+		scriptPath := filepath.Join(tree, "script")
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sbScript, err := New(Spec{Root: tree, Exec: "/script"})
+		if err != nil {
+			t.Fatalf("New(script): %v", err)
+		}
+		scriptErr := sbScript.Start(t.Context())
+		gotErrno := syscall.EINVAL
+		if !errors.Is(scriptErr, ErrUndeliverable) || errors.Is(scriptErr, syscall.Errno(0)) || errors.As(scriptErr, &gotErrno) || gotErrno != syscall.EINVAL {
+			t.Fatalf("Start(script under OS Root) = %v (errno=%v), want ErrUndeliverable without errno", scriptErr, gotErrno)
+		}
+
+		if os.Geteuid() != 0 {
+			execOnly := filepath.Join(tree, "exec-only")
+			data, err := os.ReadFile(filepath.Join(tree, "world"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(execOnly, data, 0o111); err != nil {
+				t.Fatal(err)
+			}
+			sbExecOnly, err := New(Spec{Root: tree, Exec: "/exec-only"})
+			if err != nil {
+				t.Fatalf("New(exec-only): %v", err)
+			}
+			permErr := sbExecOnly.Start(t.Context())
+			var permErrno syscall.Errno
+			if !errors.Is(permErr, ErrUndeliverable) || !errors.Is(permErr, syscall.EACCES) || !errors.Is(permErr, fs.ErrPermission) || !errors.As(permErr, &permErrno) || permErrno != syscall.EACCES {
+				t.Fatalf("Start(exec-only under OS Root) = %v (errno=%v), want ErrUndeliverable + syscall.EACCES + fs.ErrPermission", permErr, permErrno)
+			}
+		}
+	})
+
+	t.Run("minimal", func(t *testing.T) {
+		withHost(t, hostFacts{namespaces: errors.New("forced"), landlock: errors.New("landlock: forced")})
+		limits := Limits{CPUSeconds: 60}
+		assertNotExist(t, "host/missing-exec", Spec{Exec: missingHostExec, Network: true, Limits: limits})
+		assertNotExist(t, "host/missing-workdir", Spec{Exec: worldBin, WorkDir: missingHostWD, Network: true, Limits: limits})
+
+		sb, err := New(Spec{Exec: "relative-exec", Network: true, Limits: limits})
+		if err != nil {
+			t.Fatalf("New(relative): %v", err)
+		}
+		err = sb.Start(t.Context())
+		gotErrno := syscall.EINVAL
+		if !errors.Is(err, ErrUndeliverable) || errors.Is(err, syscall.Errno(0)) || errors.As(err, &gotErrno) || gotErrno != syscall.EINVAL {
+			t.Fatalf("Start(relative) = %v (errno=%v), want ErrUndeliverable without errno", err, gotErrno)
+		}
+	})
 }
 
 // runInitProtocol drives the re-exec protocol as Start does, with a
@@ -3181,7 +3539,7 @@ func runInitProtocol(t *testing.T, cfg initConfig, attr *syscall.SysProcAttr) []
 	t.Helper()
 	cmd := exec.Command("/proc/self/exe")
 	cmd.SysProcAttr = attr
-	_, _, status, err := launchInit(cmd, &cfg, nil, func() { cmd.Process.Kill() })
+	_, _, _, status, err := launchInit(cmd, &cfg, nil, func() { cmd.Process.Kill() })
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
@@ -3204,7 +3562,7 @@ func TestInitReportsApplicationFailure(t *testing.T) {
 	}
 	attr := sysProcAttr(strongRow(), false)
 	status := runInitProtocol(t, initConfig{initCommon: initCommon{Row: Strong.String(), Cmd: "/world", Env: []string{}}, Root: filepath.Join(tree, "etc", "tree-marker")}, attr)
-	if outcome, reason := classifyStatus(status); outcome != initApplyFailed || (!strings.Contains(reason, "pivot") && !strings.Contains(reason, "substrate")) {
+	if outcome, reason, _ := classifyStatus(status); outcome != initApplyFailed || (!strings.Contains(reason, "pivot") && !strings.Contains(reason, "substrate")) {
 		t.Fatalf("a root that is a file reported as %v %q (status %q)", outcome, reason, status)
 	}
 	status = runInitProtocol(t, initConfig{
@@ -3213,16 +3571,41 @@ func TestInitReportsApplicationFailure(t *testing.T) {
 		StageRoot:  true,
 		Binds:      []bind{{Source: "/nonexistent-source-for-this-test", Target: filepath.Join(tree, "grant-ro")}},
 	}, attr)
-	if outcome, reason := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "bind") {
-		t.Fatalf("a vanished bind source reported as %v %q (status %q)", outcome, reason, status)
+	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "bind") || errno != syscall.ENOENT {
+		t.Fatalf("a vanished bind source reported as %v %q errno=%v (status %q)", outcome, reason, errno, status)
 	}
 	status = runInitProtocol(t, initConfig{initCommon: initCommon{Row: Strong.String(), WorkDir: "/nonexistent-dir", Cmd: "/world", Env: []string{}}, Root: tree, StageRoot: true}, attr)
-	if outcome, reason := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "chdir") {
-		t.Fatalf("an unenterable workdir reported as %v %q (status %q)", outcome, reason, status)
+	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "chdir") || errno != syscall.ENOENT {
+		t.Fatalf("an unenterable workdir reported as %v %q errno=%v (status %q)", outcome, reason, errno, status)
 	}
-	status = runInitProtocol(t, initConfig{initCommon: initCommon{Row: "bogus", Cmd: "/bin/true", Env: []string{}}}, sysProcAttr(minimalRow(), true))
-	if outcome, reason := classifyStatus(status); outcome != initApplyFailed || !strings.Contains(reason, "unknown row") {
+	status = runInitProtocol(t, initConfig{initCommon: initCommon{Row: "bogus", Cmd: filepath.Join(tree, "world"), Env: []string{}}}, sysProcAttr(minimalRow(), true))
+	if outcome, reason, _ := classifyStatus(status); outcome != initApplyFailed || !strings.Contains(reason, "unknown row") {
 		t.Fatalf("an unknown row reported as %v %q (status %q)", outcome, reason, status)
+	}
+
+	// End-to-end Start refusal on an executable held open for writing preserves
+	// both ErrUndeliverable and syscall.ETXTBSY across the re-exec status pipe.
+	busyBin := filepath.Join(t.TempDir(), "busy-bin")
+	worldBytes, err := os.ReadFile(filepath.Join(tree, "world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(busyBin, worldBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wf, err := os.OpenFile(busyBin, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wf.Close()
+	sb, err := New(Spec{Exec: busyBin, Limits: Limits{CPUSeconds: 5}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startErr := sb.Start(t.Context())
+	var gotErrno syscall.Errno
+	if !errors.Is(startErr, ErrUndeliverable) || !errors.Is(startErr, syscall.ETXTBSY) || !errors.As(startErr, &gotErrno) || gotErrno != syscall.ETXTBSY {
+		t.Fatalf("Start(ETXTBSY) = %v (errno=%v), want ErrUndeliverable + syscall.ETXTBSY", startErr, gotErrno)
 	}
 }
 

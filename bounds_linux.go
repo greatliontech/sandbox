@@ -74,11 +74,11 @@ func selectBounds(ctx context.Context, l Limits, hierarchy *nslinux.Hierarchy) (
 		return b, nil
 	}
 	fallback := func() (bounds, error) {
-		if l.MemoryBytes > 0 {
-			b.late = append(b.late, rlimit.Limit{Resource: unix.RLIMIT_AS, Cur: l.MemoryBytes, Max: l.MemoryBytes})
-		}
 		if l.MaxProcs > 0 {
 			b.late = append(b.late, rlimit.Limit{Resource: unix.RLIMIT_NPROC, Cur: l.MaxProcs, Max: l.MaxProcs})
+		}
+		if l.MemoryBytes > 0 {
+			b.late = append(b.late, rlimit.Limit{Resource: unix.RLIMIT_AS, Cur: l.MemoryBytes, Max: l.MemoryBytes})
 		}
 		b.accounting = AccountingRlimits
 		return b, nil

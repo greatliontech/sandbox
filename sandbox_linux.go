@@ -253,7 +253,7 @@ func resolveWorld(spec Spec, r row, landlockABI int) (world, error) {
 			if w.workDir == "" {
 				wd, err := os.Getwd()
 				if err != nil {
-					return world{}, fmt.Errorf("%w: workdir: %v", ErrUndeliverable, err)
+					return world{}, undeliverableCause(err, "workdir: %v", err)
 				}
 				t.hostWorkDir = wd
 			}
@@ -289,7 +289,7 @@ func linuxSubstrateSubtree(rel string) (string, bool) {
 func checkSubstrateTreePath(what, treePath string) error {
 	rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(treePath)), "/")
 	if sub, ok := linuxSubstrateSubtree(rel); ok {
-		return fmt.Errorf("%w: %s overlaps Linux execution substrate /%s", ErrUndeliverable, what, sub)
+		return undeliverablef("%s overlaps Linux execution substrate /%s", what, sub)
 	}
 	return nil
 }
@@ -307,10 +307,10 @@ func checkSubstrateBinds(root string, binds []bind) error {
 		}
 		rel = filepath.ToSlash(rel)
 		if rel == "." {
-			return fmt.Errorf("%w: %s overlaps Linux execution substrate /proc and /dev", ErrUndeliverable, source)
+			return undeliverablef("%s overlaps Linux execution substrate /proc and /dev", source)
 		}
 		if sub, ok := linuxSubstrateSubtree(rel); ok {
-			return fmt.Errorf("%w: %s overlaps Linux execution substrate /%s", ErrUndeliverable, source, sub)
+			return undeliverablef("%s overlaps Linux execution substrate /%s", source, sub)
 		}
 		return nil
 	}
@@ -330,7 +330,7 @@ func checkSubstrateBinds(root string, binds []bind) error {
 			if errors.Is(err, ErrUndeliverable) {
 				return err
 			}
-			return fmt.Errorf("%w: %s: %v", ErrUndeliverable, b.Source, err)
+			return undeliverableCause(err, "%s: %v", b.Source, err)
 		}
 	}
 	return nil
@@ -348,7 +348,7 @@ func checkSubstrateWorkDir(root, workDir string) error {
 	relWD = filepath.ToSlash(relWD)
 	for _, sub := range []string{"proc", "dev"} {
 		if strings.HasPrefix(relWD, sub+"/") {
-			return fmt.Errorf("%w: workdir /%s lies beneath Linux execution substrate /%s", ErrUndeliverable, relWD, sub)
+			return undeliverablef("workdir /%s lies beneath Linux execution substrate /%s", relWD, sub)
 		}
 	}
 	return nil
@@ -367,10 +367,10 @@ func checkStrongExecAndWorkDir(subRoot, statedExec, statedWorkDir string) (strin
 		if errors.Is(err, ErrUndeliverable) {
 			return "", err
 		}
-		return "", fmt.Errorf("%w: exec %s: %v", ErrUndeliverable, statedExec, err)
+		return "", undeliverableCause(err, "exec %s: %v", statedExec, err)
 	}
 	if execFI.IsDir() {
-		return "", fmt.Errorf("%w: exec %s is a directory", ErrUndeliverable, statedExec)
+		return "", undeliverablef("exec %s is a directory", statedExec)
 	}
 	if statedWorkDir == "" {
 		return "", nil
@@ -382,10 +382,10 @@ func checkStrongExecAndWorkDir(subRoot, statedExec, statedWorkDir string) (strin
 		if errors.Is(err, ErrUndeliverable) {
 			return "", err
 		}
-		return "", fmt.Errorf("%w: workdir %s: %v", ErrUndeliverable, statedWorkDir, err)
+		return "", undeliverableCause(err, "workdir %s: %v", statedWorkDir, err)
 	}
 	if !wdFI.IsDir() {
-		return "", fmt.Errorf("%w: workdir %s is not a directory", ErrUndeliverable, statedWorkDir)
+		return "", undeliverablef("workdir %s is not a directory", statedWorkDir)
 	}
 	return resolvedWD, nil
 }
@@ -406,13 +406,13 @@ func linuxSubstrateTargets() []string {
 // overlaps the five /dev pseudo-devices, /proc, or /dev.
 func checkLinuxRootSubstrate(specRoot string, t treeWorld) (unreadErr, err error) {
 	if t.root == "/" {
-		return nil, fmt.Errorf("%w: root %s overlaps Linux execution substrate /proc and /dev", ErrUndeliverable, specRoot)
+		return nil, undeliverablef("root %s overlaps Linux execution substrate /proc and /dev", specRoot)
 	}
 	walkPath := specRoot
 	if !filepath.IsAbs(walkPath) {
 		wd, err := os.Getwd()
 		if err != nil {
-			return nil, fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
+			return nil, undeliverableCause(err, "root %s: %v", specRoot, err)
 		}
 		walkPath = wd + "/" + walkPath
 	}
@@ -423,7 +423,7 @@ func checkLinuxRootSubstrate(specRoot string, t treeWorld) (unreadErr, err error
 		if errors.Is(err, ErrUndeliverable) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: root %s: %v", ErrUndeliverable, specRoot, err)
+		return nil, undeliverableCause(err, "root %s: %v", specRoot, err)
 	}
 	return t.checkSubstrateRoot(specRoot, "Linux execution substrate", linuxSubstrateTargets())
 }
@@ -483,15 +483,15 @@ func checkRootSubstrate(t treeWorld, specRoot, statedExec, statedWorkDir string)
 		case errors.Is(lerr, os.ErrNotExist):
 			stageRoot = true
 		case lerr != nil:
-			return false, "", fmt.Errorf("%w: root /%s: %v", ErrUndeliverable, sub, lerr)
+			return false, "", undeliverableCause(lerr, "root /%s: %v", sub, lerr)
 		case fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir():
-			return false, "", fmt.Errorf("%w: root /%s is not a directory", ErrUndeliverable, sub)
+			return false, "", undeliverablef("root /%s is not a directory", sub)
 		}
 	}
 	if stageRoot {
 		f, oerr := os.Open(t.root)
 		if oerr != nil {
-			return false, "", fmt.Errorf("%w: root %s cannot be read for substrate staging: %v", ErrUndeliverable, t.root, oerr)
+			return false, "", undeliverableCause(oerr, "root %s cannot be read for substrate staging: %v", t.root, oerr)
 		}
 		_ = f.Close()
 	}
@@ -590,7 +590,7 @@ func checkELF(path string, static bool) error {
 	f, err := elf.Open(path)
 	if err != nil {
 		if static {
-			return fmt.Errorf("cannot be read as an ELF image (%v); this row loads static ELF entrypoints from the tree only", err)
+			return fmt.Errorf("cannot be read as an ELF image (%w); this row loads static ELF entrypoints from the tree only", err)
 		}
 		return nil
 	}
@@ -887,22 +887,19 @@ func composeInit() (execPlan, error) {
 			return execPlan{}, err
 		}
 	}
-	// The process-count bound, last: from here to exec nothing forks
-	// or spawns a thread.
-	if pidsMax != nil {
-		if _, err := fmt.Fprintf(pidsMax, "%d", cfg.PidsMax); err != nil {
-			return execPlan{}, fmt.Errorf("process bound: %w", err)
-		}
-		if err := pidsMax.Close(); err != nil {
-			pidsMax = nil
-			return execPlan{}, fmt.Errorf("process bound: %w", err)
-		}
-		pidsMax = nil
-	}
-	if err := rlimit.Set(cfg.LateRlimits); err != nil {
-		return execPlan{}, intentError{err}
-	}
-	return execPlan{Cmd: cfg.Cmd, Args: cfg.Args, Env: cfg.Env}, nil
+	// Hand off pids.max to execPayload so it is written only after
+	// runtime.LockOSThread and prepareExec heap allocations complete:
+	// from that write to execve nothing forks or spawns a thread.
+	handoffPids := pidsMax
+	pidsMax = nil
+	return execPlan{
+		Cmd:         cfg.Cmd,
+		Args:        cfg.Args,
+		Env:         cfg.Env,
+		Rlimits:     cfg.LateRlimits,
+		pidsMaxFile: handoffPids,
+		pidsMax:     cfg.PidsMax,
+	}, nil
 }
 
 // harden loads the arch guard and then the native-ABI filter policy

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -685,24 +686,36 @@ func TestCancelKillsGroup(t *testing.T) {
 
 // TestStartRefusals pins what Start refuses before anything runs.
 func TestStartRefusals(t *testing.T) {
-	cases := map[string]func(*Spec){
-		"a missing entrypoint":  func(s *Spec) { s.Exec = filepath.Join(t.TempDir(), "nope") },
-		"a relative entrypoint": func(s *Spec) { s.Exec = "relative" },
-		"a hostname":            func(s *Spec) { s.Hostname = "box" },
-		"an absent working directory": func(s *Spec) {
-			s.WorkDir = filepath.Join(t.TempDir(), "absent")
-		},
+	cases := map[string]struct {
+		mutate   func(*Spec)
+		notExist bool
+	}{
+		"a missing entrypoint":        {func(s *Spec) { s.Exec = filepath.Join(t.TempDir(), "nope") }, true},
+		"a relative entrypoint":       {func(s *Spec) { s.Exec = "relative" }, false},
+		"a hostname":                  {func(s *Spec) { s.Hostname = "box" }, false},
+		"an absent working directory": {func(s *Spec) { s.WorkDir = filepath.Join(t.TempDir(), "absent") }, true},
 	}
-	for name, mutate := range cases {
+	for name, c := range cases {
 		spec, out := payload("hello")
-		mutate(&spec)
+		c.mutate(&spec)
 		sb, err := New(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sb.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
+		err = sb.Start(context.Background())
+		if !errors.Is(err, ErrUndeliverable) {
 			t.Errorf("%s: %v, want ErrUndeliverable", name, err)
 			sb.Destroy()
+		} else if c.notExist {
+			var gotErrno syscall.Errno
+			if !errors.Is(err, fs.ErrNotExist) || !errors.As(err, &gotErrno) || gotErrno != syscall.ENOENT {
+				t.Errorf("%s: %v (errno=%v), want fs.ErrNotExist and syscall.ENOENT", name, err, gotErrno)
+			}
+		} else {
+			var gotErrno syscall.Errno
+			if errors.As(err, &gotErrno) {
+				t.Errorf("%s: %v, unexpected syscall.Errno %v", name, err, gotErrno)
+			}
 		}
 		if out.Len() != 0 {
 			t.Errorf("%s: something ran: %q", name, out.String())
@@ -1187,21 +1200,37 @@ func TestRootRefusals(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tree, "script"), []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, spec := range map[string]Spec{
-		"a script":                   {Exec: "/script", Root: tree},
-		"a missing entrypoint":       {Exec: "/nope", Root: tree},
-		"a grant absent in the tree": {Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: must(filepath.EvalSymlinks(t.TempDir())), Access: ReadWrite}}},
-		"a hostname":                 {Exec: "/payload", Root: tree, Hostname: "box"},
-		"a root that is a file":      {Exec: "/payload", Root: filepath.Join(tree, "etc", "tree-marker")},
+	for name, c := range map[string]struct {
+		spec     Spec
+		notExist bool
+	}{
+		"a script":                    {Spec{Exec: "/script", Root: tree}, false},
+		"a missing entrypoint":        {Spec{Exec: "/nope", Root: tree}, true},
+		"an absent working directory": {Spec{Exec: "/payload", Root: tree, WorkDir: "/absent"}, true},
+		"a grant absent in the tree":  {Spec{Exec: "/payload", Root: tree, PathGrants: []PathGrant{{Path: must(filepath.EvalSymlinks(t.TempDir())), Access: ReadWrite}}}, true},
+		"a hostname":                  {Spec{Exec: "/payload", Root: tree, Hostname: "box"}, false},
+		"a root that is a file":       {Spec{Exec: "/payload", Root: filepath.Join(tree, "etc", "tree-marker")}, false},
 	} {
+		spec := c.spec
 		spec.Env = []string{childEnv + "=hello"}
 		sb, err := New(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sb.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
+		err = sb.Start(context.Background())
+		if !errors.Is(err, ErrUndeliverable) {
 			t.Errorf("%s: %v, want ErrUndeliverable", name, err)
 			sb.Destroy()
+		} else if c.notExist {
+			var gotErrno syscall.Errno
+			if !errors.Is(err, fs.ErrNotExist) || !errors.As(err, &gotErrno) || gotErrno != syscall.ENOENT {
+				t.Errorf("%s: %v (errno=%v), want fs.ErrNotExist and syscall.ENOENT", name, err, gotErrno)
+			}
+		} else {
+			var gotErrno syscall.Errno
+			if errors.As(err, &gotErrno) {
+				t.Errorf("%s: %v, unexpected syscall.Errno %v", name, err, gotErrno)
+			}
 		}
 	}
 }

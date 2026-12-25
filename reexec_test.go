@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"errors"
+	"math"
 	"os"
 	"syscall"
 	"testing"
@@ -17,27 +18,68 @@ func TestClassifyStatus(t *testing.T) {
 		in     string
 		want   initOutcome
 		reason string
+		errno  syscall.Errno
 	}{
-		{"", initDied, ""},
-		{statusExecing, initExeced, ""},
-		{statusFailed + "why", initRefused, "why"},
-		{statusApplyFailed + "how", initApplyFailed, "how"},
-		{statusExecing + statusFailed + "exec x: y", initRefused, "exec x: y"},
-		{statusApplying, initApplierDied, ""},
-		{statusApplying + statusFailed + "exec /usr/bin/sandbox-exec: argument list too long", initRefused, "exec /usr/bin/sandbox-exec: argument list too long"},
-		{statusApplying + statusApplyFailed + "exec /usr/bin/sandbox-exec: no such file", initApplyFailed, "exec /usr/bin/sandbox-exec: no such file"},
-		{statusApplying + statusStaged, initStageDied, ""},
-		{statusApplying + statusStaged + statusFailed + "bound: EINVAL", initRefused, "bound: EINVAL"},
-		{statusApplying + statusStaged + statusExecing, initExeced, ""},
-		{statusApplying + statusStaged + statusExecing + statusFailed + "exec x: y", initRefused, "exec x: y"},
-		{statusApplying + statusStaged + statusApplyFailed + "decode", initApplyFailed, "decode"},
-		{statusApplying + statusExecing, initGarbled, ""},
-		{statusApplying + "junk", initGarbled, ""},
-		{"junk", initGarbled, ""},
+		{"", initDied, "", 0},
+		{statusExecing, initExeced, "", 0},
+		{statusFailed + "why", initRefused, "why", 0},
+		{statusApplyFailed + "how", initApplyFailed, "how", 0},
+		{statusExecing + statusFailed + "exec x: y", initRefused, "exec x: y", 0},
+		{formatStatusFailure(statusExecing+statusFailed, "exec x: text file busy", syscall.ETXTBSY), initRefused, "exec x: text file busy", syscall.ETXTBSY},
+		{statusApplying, initApplierDied, "", 0},
+		{statusApplying + statusFailed + "exec /usr/bin/sandbox-exec: argument list too long", initRefused, "exec /usr/bin/sandbox-exec: argument list too long", 0},
+		{statusApplying + formatStatusFailure(statusFailed, "exec /usr/bin/sandbox-exec: argument list too long", syscall.E2BIG), initRefused, "exec /usr/bin/sandbox-exec: argument list too long", syscall.E2BIG},
+		{statusApplying + statusApplyFailed + "exec /usr/bin/sandbox-exec: no such file", initApplyFailed, "exec /usr/bin/sandbox-exec: no such file", 0},
+		{statusApplying + formatStatusFailure(statusApplyFailed, "exec /usr/bin/sandbox-exec: no such file", syscall.ENOENT), initApplyFailed, "exec /usr/bin/sandbox-exec: no such file", syscall.ENOENT},
+		{statusApplying + statusStaged, initStageDied, "", 0},
+		{statusApplying + statusStaged + statusFailed + "bound: EINVAL", initRefused, "bound: EINVAL", 0},
+		{statusApplying + statusStaged + statusExecing, initExeced, "", 0},
+		{statusApplying + statusStaged + statusExecing + statusFailed + "exec x: y", initRefused, "exec x: y", 0},
+		{statusApplying + statusStaged + formatStatusFailure(statusExecing+statusFailed, "exec x: text file busy", syscall.ETXTBSY), initRefused, "exec x: text file busy", syscall.ETXTBSY},
+		{statusApplying + statusStaged + statusApplyFailed + "decode", initApplyFailed, "decode", 0},
+		{formatStatusFailure(statusFailed, "chdir /a:b:c: no such file", syscall.ENOENT), initRefused, "chdir /a:b:c: no such file", syscall.ENOENT},
+		{formatStatusFailure(statusFailed, "why", syscall.Errno(0)), initRefused, "why", 0},
+		{formatStatusFailure(statusFailed, "perm", syscall.Errno(1)), initRefused, "perm", syscall.Errno(1)},
+		{formatStatusFailure(statusFailed, "badf", syscall.Errno(9)), initRefused, "badf", syscall.Errno(9)},
+		{formatStatusFailure(statusFailed, "child", syscall.Errno(10)), initRefused, "child", syscall.Errno(10)},
+		{formatStatusFailure(statusFailed, "msgsize", syscall.Errno(90)), initRefused, "msgsize", syscall.Errno(90)},
+		{formatStatusFailure(statusFailed, "max32", syscall.Errno(math.MaxUint32)), initRefused, "max32", syscall.Errno(math.MaxUint32)},
+		{statusFailed + statusErrno + "4294967295:why", initRefused, "why", syscall.Errno(math.MaxUint32)},
+		{statusFailed + statusErrno + "4294967296:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + ":why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "1a:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "1_0:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "+1:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "-1:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "/1:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + ";:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + " 1:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "1 :why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "0:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "01:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "abc:why", initGarbled, "", 0},
+		{statusFailed + statusErrno + "26", initGarbled, "", 0},
+		{statusApplying + statusExecing, initGarbled, "", 0},
+		{statusApplying + "junk", initGarbled, "", 0},
+		{"junk", initGarbled, "", 0},
 	} {
-		got, reason := classifyStatus([]byte(c.in))
-		if got != c.want || reason != c.reason {
-			t.Errorf("classifyStatus(%q) = %v %q, want %v %q", c.in, got, reason, c.want, c.reason)
+		got, reason, errno := classifyStatus([]byte(c.in))
+		if got != c.want || reason != c.reason || errno != c.errno {
+			t.Errorf("classifyStatus(%q) = %v %q %v, want %v %q %v", c.in, got, reason, errno, c.want, c.reason, c.errno)
+		}
+	}
+
+	wantMaxPtr := syscall.Errno(0)
+	if uint64(^uintptr(0)) <= math.MaxUint32 {
+		wantMaxPtr = syscall.Errno(^uintptr(0))
+	}
+	if got, reason, errno := classifyStatus([]byte(formatStatusFailure(statusFailed, "maxptr", syscall.Errno(^uintptr(0))))); got != initRefused || reason != "maxptr" || errno != wantMaxPtr {
+		t.Errorf("formatStatusFailure(^uintptr(0)) round-trip = %v %q %v, want %v %q %v", got, reason, errno, initRefused, "maxptr", wantMaxPtr)
+	}
+	if uint64(^uintptr(0)) > math.MaxUint32 {
+		over := uint64(math.MaxUint32) + 1
+		if got, reason, errno := classifyStatus([]byte(formatStatusFailure(statusFailed, "over32", syscall.Errno(uintptr(over))))); got != initRefused || reason != "over32" || errno != 0 {
+			t.Errorf("formatStatusFailure(MaxUint32+1) round-trip = %v %q %v, want %v %q 0", got, reason, errno, initRefused, "over32")
 		}
 	}
 }

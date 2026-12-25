@@ -30,10 +30,27 @@ type Limit struct {
 // long-lived caller applying a NOFILE limit here also changes what its
 // later os/exec children inherit.
 func Set(limits []Limit) error {
-	for _, rl := range limits {
-		if err := syscall.Setrlimit(rl.Resource, &syscall.Rlimit{Cur: rl.Cur, Max: rl.Max}); err != nil {
-			return fmt.Errorf("setrlimit resource %d to %d/%d: %w", rl.Resource, rl.Cur, rl.Max, err)
-		}
+	rl, errno := SetRaw(limits)
+	if errno != 0 {
+		return fmt.Errorf("setrlimit resource %d to %d/%d: %w", rl.Resource, rl.Cur, rl.Max, errno)
 	}
 	return nil
+}
+
+// SetRaw applies each limit via syscall.Setrlimit without allocating on
+// failure, returning the failing Limit and non-zero syscall.Errno so immediate
+// pre-exec callers can report refusals after RLIMIT_AS is active without
+// triggering Go heap allocations.
+func SetRaw(limits []Limit) (Limit, syscall.Errno) {
+	var lim syscall.Rlimit
+	for _, rl := range limits {
+		lim.Cur, lim.Max = rl.Cur, rl.Max
+		if err := syscall.Setrlimit(rl.Resource, &lim); err != nil {
+			if errno, ok := err.(syscall.Errno); ok && errno != 0 {
+				return rl, errno
+			}
+			return rl, syscall.EINVAL
+		}
+	}
+	return Limit{}, 0
 }

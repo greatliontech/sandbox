@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -716,27 +718,47 @@ func TestSignalKillsPayloadAlone(t *testing.T) {
 // TestStartRefusals pins what the rows refuse before anything runs.
 func TestStartRefusals(t *testing.T) {
 	requireAppContainer(t)
-	for name, change := range map[string]func(*Spec){
-		"a hostname":         func(s *Spec) { s.Hostname = "box" },
-		"a Root":             func(s *Spec) { s.Root = t.TempDir() },
-		"an open-file bound": func(s *Spec) { s.Limits.MaxFiles = 64 },
-		"a missing exec":     func(s *Spec) { s.Exec = filepath.Join(t.TempDir(), "nope.exe") },
-		"a relative exec":    func(s *Spec) { s.Exec = "nope.exe" },
-		"overlapping grants": func(s *Spec) {
+	for name, c := range map[string]struct {
+		change     func(*Spec)
+		notExist   bool
+		wantSubstr string
+	}{
+		"a hostname":               {func(s *Spec) { s.Hostname = "box" }, false, ""},
+		"a Root":                   {func(s *Spec) { s.Root = t.TempDir() }, false, ""},
+		"an open-file bound":       {func(s *Spec) { s.Limits.MaxFiles = 64 }, false, ""},
+		"a missing exec":           {func(s *Spec) { s.Exec = filepath.Join(t.TempDir(), "nope.exe") }, true, ""},
+		"an absent workdir":        {func(s *Spec) { s.WorkDir = filepath.Join(t.TempDir(), "absent") }, true, ""},
+		"a workdir that is a file": {func(s *Spec) { s.WorkDir = s.Exec }, false, "is not a directory"},
+		"a relative exec":          {func(s *Spec) { s.Exec = "nope.exe" }, false, ""},
+		"overlapping grants": {func(s *Spec) {
 			d := t.TempDir()
 			os.Mkdir(filepath.Join(d, "in"), 0o755)
 			s.PathGrants = []PathGrant{{Path: d}, {Path: filepath.Join(d, "in")}}
-		},
+		}, false, ""},
 	} {
 		spec, _ := payload("hello")
-		change(&spec)
+		c.change(&spec)
 		sb, err := New(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sb.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
+		err = sb.Start(context.Background())
+		if !errors.Is(err, ErrUndeliverable) {
 			t.Errorf("%s: Start = %v, want ErrUndeliverable", name, err)
 			sb.Destroy()
+		} else if c.notExist {
+			var gotErrno syscall.Errno
+			if !errors.Is(err, fs.ErrNotExist) || !errors.As(err, &gotErrno) || gotErrno == 0 {
+				t.Errorf("%s: Start = %v (errno=%v), want fs.ErrNotExist and non-zero syscall.Errno", name, err, gotErrno)
+			}
+		} else {
+			var gotErrno syscall.Errno
+			if errors.As(err, &gotErrno) {
+				t.Errorf("%s: Start = %v, unexpected syscall.Errno %v", name, err, gotErrno)
+			}
+			if c.wantSubstr != "" && !strings.Contains(err.Error(), c.wantSubstr) {
+				t.Errorf("%s: Start = %v, want substring %q", name, err, c.wantSubstr)
+			}
 		}
 	}
 }
@@ -1012,28 +1034,47 @@ func TestRootRefusals(t *testing.T) {
 	if err := os.WriteFile(outside, must(os.ReadFile(must(os.Executable()))), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cases := map[string]Spec{
-		"a script":                 {Exec: "/script.bat", Root: tree},
-		"a library":                {Exec: "/lib.dll", Root: tree},
-		"a missing entrypoint":     {Exec: "/nope.exe", Root: tree},
-		"a host path":              {Exec: filepath.Join(tree, "payload.exe"), Root: tree},
-		"a hostname":               {Exec: "/payload.exe", Root: tree, Hostname: "box"},
-		"a root that is a file":    {Exec: "/payload.exe", Root: filepath.Join(tree, "etc", "tree-marker")},
-		"a grant within the tree":  {Exec: "/payload.exe", Root: tree, PathGrants: []PathGrant{{Path: filepath.Join(tree, "grant-rw"), Access: ReadWrite}}},
-		"a grant holding the tree": {Exec: "/payload.exe", Root: tree, PathGrants: []PathGrant{{Path: parent, Access: ReadWrite}}},
+	cases := map[string]struct {
+		spec     Spec
+		notExist bool
+	}{
+		"a script":                    {Spec{Exec: "/script.bat", Root: tree}, false},
+		"a library":                   {Spec{Exec: "/lib.dll", Root: tree}, false},
+		"a missing entrypoint":        {Spec{Exec: "/nope.exe", Root: tree}, true},
+		"an absent working directory": {Spec{Exec: "/payload.exe", Root: tree, WorkDir: "/absent"}, true},
+		"a host path":                 {Spec{Exec: filepath.Join(tree, "payload.exe"), Root: tree}, false},
+		"a hostname":                  {Spec{Exec: "/payload.exe", Root: tree, Hostname: "box"}, false},
+		"a root that is a file":       {Spec{Exec: "/payload.exe", Root: filepath.Join(tree, "etc", "tree-marker")}, false},
+		"a grant within the tree":     {Spec{Exec: "/payload.exe", Root: tree, PathGrants: []PathGrant{{Path: filepath.Join(tree, "grant-rw"), Access: ReadWrite}}}, false},
+		"a grant holding the tree":    {Spec{Exec: "/payload.exe", Root: tree, PathGrants: []PathGrant{{Path: parent, Access: ReadWrite}}}, false},
 	}
 	if link(t, outside, filepath.Join(tree, "out.exe")) {
-		cases["a link out of the tree"] = Spec{Exec: "/out.exe", Root: tree}
+		cases["a link out of the tree"] = struct {
+			spec     Spec
+			notExist bool
+		}{Spec{Exec: "/out.exe", Root: tree}, false}
 	}
-	for name, spec := range cases {
+	for name, c := range cases {
+		spec := c.spec
 		spec.Env = []string{childEnv + "=hello"}
 		sb, err := New(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sb.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
+		err = sb.Start(context.Background())
+		if !errors.Is(err, ErrUndeliverable) {
 			t.Errorf("%s: %v, want ErrUndeliverable", name, err)
 			sb.Destroy()
+		} else if c.notExist {
+			var gotErrno syscall.Errno
+			if !errors.Is(err, fs.ErrNotExist) || !errors.As(err, &gotErrno) || gotErrno == 0 {
+				t.Errorf("%s: %v (errno=%v), want fs.ErrNotExist and non-zero syscall.Errno", name, err, gotErrno)
+			}
+		} else {
+			var gotErrno syscall.Errno
+			if errors.As(err, &gotErrno) {
+				t.Errorf("%s: %v, unexpected syscall.Errno %v", name, err, gotErrno)
+			}
 		}
 	}
 }

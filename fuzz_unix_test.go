@@ -4,8 +4,10 @@ package sandbox
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -15,8 +17,17 @@ func FuzzClassifyStatus(f *testing.F) {
 		[]byte(""),
 		[]byte(statusExecing),
 		[]byte(statusFailed + "chdir /x: ENOENT"),
+		[]byte(statusFailed + statusErrno + "26:exec /x: text file busy"),
+		[]byte(statusFailed + statusErrno + "9:badf"),
+		[]byte(statusFailed + statusErrno + "10:child"),
+		[]byte(statusFailed + statusErrno + "1_0:underscore"),
+		[]byte(statusFailed + statusErrno + "0:zero"),
+		[]byte(statusFailed + statusErrno + "01:leading-zero"),
+		[]byte(statusFailed + statusErrno + "4294967295:max32"),
+		[]byte(statusFailed + statusErrno + "4294967296:over32"),
 		[]byte(statusApplyFailed + "pivot: ENOTDIR"),
 		[]byte(statusExecing + statusFailed + "exec /x: EACCES"),
+		[]byte(statusExecing + statusFailed + statusErrno + "13:exec /x: permission denied"),
 		[]byte(statusApplying),
 		[]byte(statusApplying + statusFailed + "E2BIG"),
 		[]byte(statusApplying + statusApplyFailed + "exec sandbox-exec: ENOENT"),
@@ -35,7 +46,7 @@ func FuzzClassifyStatus(f *testing.F) {
 		if len(status) > 16<<10 {
 			return
 		}
-		outcome, reason := classifyStatus(status)
+		outcome, reason, errno := classifyStatus(status)
 		switch outcome {
 		case initDied, initRefused, initApplyFailed, initExeced, initGarbled, initApplierDied, initStageDied:
 		default:
@@ -48,9 +59,19 @@ func FuzzClassifyStatus(f *testing.F) {
 				t.Fatalf("classifyStatus(%q) returned initExeced for unexpected status", status)
 			}
 		}
-		// Non-error outcomes must not report a reason.
-		if outcome != initRefused && outcome != initApplyFailed && reason != "" {
-			t.Fatalf("classifyStatus(%q) = (%v, %q), unexpected reason", status, outcome, reason)
+		// Non-error outcomes must not report a reason or errno.
+		if outcome != initRefused && outcome != initApplyFailed && (reason != "" || errno != 0) {
+			t.Fatalf("classifyStatus(%q) = (%v, %q, %v), unexpected reason/errno", status, outcome, reason, errno)
+		}
+		// Non-zero errnos must come from an exact canonical positive uint32 decimal frame.
+		if errno != 0 {
+			if uint64(errno) > math.MaxUint32 {
+				t.Fatalf("classifyStatus(%q) returned out-of-range uint32 errno %d", status, uint64(errno))
+			}
+			wantFrame := statusErrno + strconv.FormatUint(uint64(errno), 10) + ":"
+			if !strings.Contains(string(status), wantFrame) {
+				t.Fatalf("classifyStatus(%q) = errno %d without canonical frame %q", status, uint64(errno), wantFrame)
+			}
 		}
 	})
 }

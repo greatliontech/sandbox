@@ -39,9 +39,11 @@ from `New` and `Reach` (`sandbox_other.go`).
     `TierError`, `New`, `Reach`), portable spelling validation, CPU-bound
     overflow checks (`checkCPUSeconds`), and shared row-refusal and
     world-resolution rules.
-  - `reexec.go`, `probe*.go`, `world_unix.go`: Self-re-exec helper protocol
-    for Linux/macOS isolation setup, cached host capability probes, and shared
-    Unix in-tree symlink resolution (`world_unix.go`, `//go:build linux || darwin`).
+  - `reexec.go`, `exec_*.go`, `probe*.go`, `world_unix.go`: Self-re-exec helper
+    protocol for Linux/macOS isolation setup, zero-allocation pre-exec payload
+    preparation and `execve` handoff (`exec_linux.go`, `exec_darwin.go`),
+    cached host capability probes, and shared Unix in-tree symlink resolution
+    (`world_unix.go`, `//go:build linux || darwin`).
   - `sandbox_linux.go`, `rows_linux.go`, `world_linux.go`,
     `bounds_linux.go`, `hardening_linux.go`: Linux `Strong`, `OS` (Landlock +
     seccomp), and `Minimal` rows, mount-table resolution, and cgroup/rlimit

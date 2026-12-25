@@ -17,7 +17,7 @@ const maxCPUSeconds uint64 = math.MaxInt64 / uint64(time.Second)
 // time.Duration or native tick counts.
 func checkCPUSeconds(cpu uint64) error {
 	if cpu > maxCPUSeconds {
-		return fmt.Errorf("%w: CPUSeconds %d exceeds maximum representable bound (%d)", ErrUndeliverable, cpu, maxCPUSeconds)
+		return undeliverablef("CPUSeconds %d exceeds maximum representable bound (%d)", cpu, maxCPUSeconds)
 	}
 	return nil
 }
