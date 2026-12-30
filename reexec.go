@@ -114,7 +114,7 @@ type execPlan struct {
 // exec plan: the command, its arguments and its environment.
 func runInit() {
 	if os.Getenv(envProbe) == "1" {
-		os.Exit(0) // a host probe: the clone succeeded, nothing else is asked
+		rawExit(0) // a host probe: the clone succeeded, nothing else is asked
 	}
 	status := statusPipe()
 	report := func(msg string) {
@@ -133,7 +133,7 @@ func runInit() {
 		} else {
 			report(formatStatusFailure(statusApplyFailed, err.Error(), err))
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 	if plan.Staged {
 		// The applier inherits the pipe; the second stage writes the
@@ -142,7 +142,7 @@ func runInit() {
 		if status != nil {
 			if _, err := status.WriteString(statusApplying); err != nil {
 				fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
-				os.Exit(127)
+				rawExit(127)
 			}
 		}
 		argv := append([]string{plan.Cmd}, plan.Args...)
@@ -156,11 +156,11 @@ func runInit() {
 		} else {
 			report(formatStatusFailure(statusApplyFailed, reason, err))
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 	if plan.Run != nil {
 		plan.Run(status)
-		os.Exit(127)
+		rawExit(127)
 	}
 	execPayload(status, plan)
 }
@@ -186,7 +186,7 @@ func execPayload(status *os.File, plan execPlan) {
 		} else {
 			fmt.Fprintln(os.Stderr, "sandbox-init:", reason)
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 	argv := append([]string{plan.Cmd}, plan.Args...)
 	prep, err := prepareExec(plan.Cmd, argv, plan.Env)
@@ -204,7 +204,7 @@ func execPayload(status *os.File, plan execPlan) {
 				_ = syscall.Close(plan.execAckFD)
 			}
 			fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
-			os.Exit(127)
+			rawExit(127)
 		}
 	}
 	pidsFD := -1

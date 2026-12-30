@@ -598,13 +598,13 @@ func runStage() {
 	if status != nil {
 		if _, err := status.WriteString(statusStaged); err != nil {
 			fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
-			os.Exit(127)
+			rawExit(127)
 		}
 	}
 	var plan execPlan
 	if err := json.Unmarshal([]byte(os.Getenv(envPlan)), &plan); err != nil {
 		report(formatStatusFailure(statusApplyFailed, fmt.Sprintf("decode the second stage's plan: %v", err), err))
-		os.Exit(127)
+		rawExit(127)
 	}
 	execPayload(status, plan)
 }

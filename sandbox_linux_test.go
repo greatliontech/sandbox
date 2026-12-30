@@ -6556,3 +6556,41 @@ func TestSupervisedInitHelpersUnit(t *testing.T) {
 		t.Fatalf("Signal(9999) = %v, want EINVAL", err)
 	}
 }
+
+// TestSupervisedStrongBypassesHostRuntimeBeforeExit verifies that the
+// re-execed PID-1 supervisor exits directly via rawExit rather than Go's
+// os.Exit(0) runtime hooks (such as ThreadSanitizer's 1000ms default
+// atexit_sleep_ms stall under -race or host coverage/LSan exit hooks):
+// five sequential supervised Strong runs must finish well below the 5s
+// cumulative floor that os.Exit(0) under default -race would impose.
+func TestSupervisedStrongBypassesHostRuntimeBeforeExit(t *testing.T) {
+	requireTree(t)
+	requireUserns(t)
+
+	const runs = 5
+	start := time.Now()
+	for i := 0; i < runs; i++ {
+		sb, err := New(Spec{
+			Exec:    "/world",
+			Args:    []string{"exit", "0"},
+			Root:    worldTree,
+			MinTier: Strong,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("run %d Start: %v", i, err)
+		}
+		if sb.Tier() != Strong {
+			_ = sb.Destroy()
+			t.Fatalf("run %d Tier = %v, want Strong", i, sb.Tier())
+		}
+		if st, err := sb.Wait(); err != nil || st.Code != 0 {
+			t.Fatalf("run %d Wait = %+v, %v", i, st, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("%d sequential supervised Strong runs took %v, want < 4s (no 1s per-run racefini atexit_sleep_ms stall)", runs, elapsed)
+	}
+}

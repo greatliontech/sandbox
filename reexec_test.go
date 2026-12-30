@@ -6,8 +6,10 @@ import (
 	"errors"
 	"math"
 	"os"
+	"os/exec"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // TestClassifyStatus pins the status pipe's reading on every platform
@@ -103,5 +105,31 @@ func TestInitUnread(t *testing.T) {
 		if got := initUnread(c.err, []byte(c.status)); got != c.want {
 			t.Errorf("initUnread(%v, %q) = %v, want %v", c.err, c.status, got, c.want)
 		}
+	}
+}
+
+// TestHostProbeBypassesHostRuntimeBeforeExit verifies on every platform
+// that re-execs (Linux and Darwin) that the _SANDBOX_PROBE=1 path in
+// runInit exits directly via rawExit(0) rather than Go's os.Exit(0)
+// runtime hooks (such as ThreadSanitizer's 1000ms default
+// atexit_sleep_ms stall under -race): five sequential host-probe
+// self-execs must complete well below the 5s floor os.Exit(0) would
+// impose under default -race.
+func TestHostProbeBypassesHostRuntimeBeforeExit(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	const runs = 5
+	start := time.Now()
+	for i := 0; i < runs; i++ {
+		cmd := exec.Command(exe)
+		cmd.Env = hostProbeEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("probe %d failed: %v\n%s", i, err, out)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("%d sequential host-probe re-execs took %v, want < 4s (no 1s per-run racefini atexit_sleep_ms stall)", runs, elapsed)
 	}
 }

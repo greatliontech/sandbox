@@ -1268,10 +1268,10 @@ func runStage() {
 	if childStr := os.Getenv(envSupervisorChild); childStr != "" {
 		childPid, err := strconv.Atoi(childStr)
 		if err != nil || childPid <= 1 {
-			os.Exit(127)
+			rawExit(127)
 		}
 		runSupervisorLoop(childPid)
-		os.Exit(127)
+		rawExit(127)
 	}
 	runPayloadStage()
 }
@@ -1291,7 +1291,7 @@ func runPayloadStage() {
 			_, _ = status.WriteString(formatStatusFailure(statusApplyFailed, err.Error(), err))
 			_ = status.Close()
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 
 	var pidsMax *os.File
@@ -1327,7 +1327,7 @@ func runPayloadStage() {
 		} else {
 			fmt.Fprintln(os.Stderr, "sandbox-init:", ferr)
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 
 	_ = unix.Chdir("/")
@@ -1346,7 +1346,7 @@ func runPayloadStage() {
 		if status != nil {
 			_ = status.Close()
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 
 	if cfg.Hostname != "" {
@@ -1398,7 +1398,7 @@ func runPayloadStage() {
 		if status != nil {
 			_ = status.Close()
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 	if gn != len(barrierFrame) || barrierFrame[0] != 'G' {
 		failStage(errors.New("supervisor failed after world composition"))
@@ -1734,7 +1734,7 @@ func runSupervisedInit(status *os.File, cfg initConfig) {
 	statusFD, statusMoveErr := moveFileHigh(status)
 	if statusMoveErr != nil {
 		fmt.Fprintln(os.Stderr, "sandbox-init: relocate status fd:", statusMoveErr)
-		os.Exit(127)
+		rawExit(127)
 	}
 	sigFD, sigMoveErr := moveRawFDHigh(cfg.SigFD)
 	exitFD, exitMoveErr := moveRawFDHigh(cfg.ExitFD)
@@ -1759,7 +1759,7 @@ func runSupervisedInit(status *os.File, cfg initConfig) {
 				_ = syscall.Close(fd)
 			}
 		}
-		os.Exit(code)
+		rawExit(code)
 	}
 	for _, merr := range []error{sigMoveErr, exitMoveErr, cgMoveErr} {
 		if merr != nil {
@@ -1944,13 +1944,13 @@ func runSupervisedInit(status *os.File, cfg initConfig) {
 	_, _ = reapSpecificChild(childPid)
 	_ = writeStatusFD(statusFD, formatStatusFailure(statusApplyFailed, fmt.Sprintf("exec supervisor: %v", execErr), execErr))
 	_ = syscall.Close(statusFD)
-	os.Exit(127)
+	rawExit(127)
 }
 
 func runSupervisorLoop(childPid int) {
 	sigFD, exitFD, supReadyW, worldDoneR, barrierW, execAckR, ok := parseSupervisorFDs(os.Getenv(envSupervisorFDs))
 	if !ok {
-		os.Exit(127)
+		rawExit(127)
 	}
 	for _, fd := range []int{sigFD, exitFD, supReadyW, worldDoneR, barrierW, execAckR} {
 		if fd > 0 {
@@ -1969,9 +1969,9 @@ func runSupervisorLoop(childPid int) {
 		}
 		ws, ok := reapSpecificChild(childPid)
 		if ok {
-			os.Exit(exitCodeFromChildWait(ws))
+			rawExit(exitCodeFromChildWait(ws))
 		}
-		os.Exit(127)
+		rawExit(127)
 	}
 
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
@@ -2104,12 +2104,12 @@ func runSupervisorLoop(childPid int) {
 		_ = syscall.Close(exitFD)
 	}
 	if waitErr != nil {
-		os.Exit(127)
+		rawExit(127)
 	}
 	if ws.Exited() && ws.ExitStatus() == 0 {
-		os.Exit(0)
+		rawExit(0)
 	}
-	os.Exit(exitCodeFromChildWait(ws))
+	rawExit(exitCodeFromChildWait(ws))
 }
 
 func reapSupervisedTree(childPid int, measureCPU bool, procFD int, childMu *sync.Mutex, childReaped *bool) (syscall.WaitStatus, time.Duration, bool, error) {
