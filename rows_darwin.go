@@ -47,6 +47,9 @@ func (r row) refuses(spec Spec) error {
 		if spec.Hostname != "" {
 			return undeliverable("presents no hostname")
 		}
+		if spec.AsInit {
+			return undeliverable("has no PID namespace to run as PID 1")
+		}
 		return nil
 	}
 	return minimalRefuses(spec, undeliverable)

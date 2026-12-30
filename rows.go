@@ -34,6 +34,8 @@ func minimalRefuses(spec Spec, undeliverable func(what string) error) error {
 		return undeliverable("cannot restrict the world to a Root")
 	case spec.Hostname != "":
 		return undeliverable("presents no hostname")
+	case spec.AsInit:
+		return undeliverable("has no PID namespace to run as PID 1")
 	case !spec.Network:
 		return undeliverable("cannot deny the network: Network must be granted to run on it")
 	}

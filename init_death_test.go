@@ -5,6 +5,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -25,7 +26,55 @@ var _ = func() int {
 		if m := initDeathMarker(os.Getpid()); m != "" {
 			os.Remove(m)
 		}
+		if m := stage2DeathMarker(); m != "" {
+			os.Remove(m)
+		}
 		return 0
+	}
+	if os.Getenv(envInit) == "2" && os.Getenv("_SANDBOX_SUPERVISOR_CHILD") == "" {
+		if m := stage2DeathMarker(); m != "" {
+			if b, err := os.ReadFile(m); err == nil {
+				switch strings.TrimSpace(string(b)) {
+				case "early":
+					os.Exit(4)
+				case "late":
+					if cfgF := os.NewFile(3, "stage-cfg"); cfgF != nil {
+						_, _ = io.Copy(io.Discard, cfgF)
+						_ = cfgF.Close()
+					}
+					if supF := os.NewFile(5, "sup-ready"); supF != nil {
+						var one [1]byte
+						_, _ = supF.Read(one[:])
+						_ = supF.Close()
+					}
+					os.Exit(5)
+				case "post-ack":
+					if cfgF := os.NewFile(3, "stage-cfg"); cfgF != nil {
+						_, _ = io.Copy(io.Discard, cfgF)
+						_ = cfgF.Close()
+					}
+					if supF := os.NewFile(5, "sup-ready"); supF != nil {
+						var one [1]byte
+						_, _ = supF.Read(one[:])
+						_ = supF.Close()
+					}
+					if worldF := os.NewFile(6, "world-done"); worldF != nil {
+						_, _ = worldF.Write([]byte("N"))
+						_ = worldF.Close()
+					}
+					if barF := os.NewFile(7, "barrier"); barF != nil {
+						var bar [9]byte
+						_, _ = io.ReadFull(barF, bar[:])
+						_ = barF.Close()
+					}
+					if ackF := os.NewFile(8, "exec-ack"); ackF != nil {
+						_, _ = ackF.Write([]byte("E"))
+						_ = ackF.Close()
+					}
+					os.Exit(6)
+				}
+			}
+		}
 	}
 	if os.Getenv(envInit) == "1" && os.Getenv(envProbe) == "" {
 		if m := initDeathMarker(os.Getppid()); m != "" {
@@ -65,6 +114,14 @@ func initDeathMarker(pid int) string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(exe), "sandbox-init-death-"+strconv.Itoa(pid))
+}
+
+func stage2DeathMarker() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(exe), "sandbox-stage2-death")
 }
 
 // TestInitDeathReported pins the Re-exec clause's report on every

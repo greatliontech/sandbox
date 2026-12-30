@@ -724,6 +724,7 @@ func TestStartRefusals(t *testing.T) {
 		wantSubstr string
 	}{
 		"a hostname":               {func(s *Spec) { s.Hostname = "box" }, false, ""},
+		"as init":                  {func(s *Spec) { s.AsInit = true }, false, ""},
 		"a Root":                   {func(s *Spec) { s.Root = t.TempDir() }, false, ""},
 		"an open-file bound":       {func(s *Spec) { s.Limits.MaxFiles = 64 }, false, ""},
 		"a missing exec":           {func(s *Spec) { s.Exec = filepath.Join(t.TempDir(), "nope.exe") }, true, ""},

@@ -36,16 +36,17 @@ independent by design.
   tier grades how strongly delivered intent is enforced — it never
   substitutes for delivery. A `PathGrant` is a bind mount under one
   mechanism and an allowlist rule under another, and the caller cannot
-  tell; a stated `Hostname` on a row with no way to present one is a
-  refusal, not an omission. An undeliverable intent is its own refusal
-  (`ErrUndeliverable`), distinguishable from a tier refusal
-  (`ErrWeakerThanRequired`): "this host cannot do what you asked" and
-  "this host cannot do it strongly enough" call for different caller
-  responses. Where the host kernel refused delivery with a platform
-  `syscall.Errno` (such as `ETXTBSY`, `ENOENT`, `EACCES`, or `E2BIG`
-  during world resolution, working-directory entry, or `exec`),
-  `Start`'s refusal preserves that `syscall.Errno` for `errors.Is` and
-  `errors.As` alongside `ErrUndeliverable`.
+  tell; a stated `Hostname` on a row with no way to present one, or
+  `AsInit` on a row with no isolated PID namespace to make the payload
+  PID 1 of, is a refusal, not an omission. An undeliverable intent is
+  its own refusal (`ErrUndeliverable`), distinguishable from a tier
+  refusal (`ErrWeakerThanRequired`): "this host cannot do what you
+  asked" and "this host cannot do it strongly enough" call for
+  different caller responses. Where the host kernel refused delivery
+  with a platform `syscall.Errno` (such as `ETXTBSY`, `ENOENT`,
+  `EACCES`, or `E2BIG` during world resolution, working-directory entry,
+  or `exec`), `Start`'s refusal preserves that `syscall.Errno` for
+  `errors.Is` and `errors.As` alongside `ErrUndeliverable`.
 - **Rows are selected by probes, then applied whole.** Before exec, the
   backend selects the highest ladder row this host's probed facts
   satisfy — user-namespace availability, Landlock ABI, profile
@@ -288,6 +289,33 @@ independent by design.
   sandbox ended exiting with `KillExitCode` (137), and `Signal`
   delivers `os.Kill` alone there, as a termination of the payload's
   process, refusing every other signal as undeliverable.
+- **A command is not an init unless `AsInit` says so.** Every unix run
+  places the payload in its own session (`setsid` on `Linux Strong`,
+  detaching any controlling terminal of the caller's) or process group
+  (`setpgid` on `Linux OS`, `Linux Minimal`, and `darwin`), keeping
+  `kill(0, sig)` inside the run. By default (`AsInit` false),
+  the payload runs as an ordinary non-init process (`PID > 1` on unix)
+  whose default signal dispositions hold (`Signal` delivering catchable
+  signals such as `SIGTERM` terminates a payload with default handlers
+  on `Linux Strong` just as on `Linux OS` and `darwin`) and whose
+  orphaned descendants are reaped for it: on `Linux Strong`, the
+  re-exec'd init remains as `PID 1` of the PID namespace outside the
+  payload's cgroup (so cgroup memory and process-count bounds cover the
+  payload's subtree alone; under the non-cgroup `RLIMIT_NPROC`
+  fallback, the user-namespace thread bound reserves the frozen init's
+  own task count so the payload receives its stated budget), spawns the
+  payload in its own session into the payload's cgroup (with `Signal`
+  targeting the payload directly rather than the namespace's init),
+  reads the payload's process CPU clock before reaping when
+  `CPUSeconds` is set, and reaps all reparented orphan descendants
+  until the payload terminates. When `AsInit` is
+  true, the payload runs directly as `PID 1` of an isolated PID
+  namespace (in its own session, adopting reparented orphans itself,
+  protected from uncaught default-disposition signals by the kernel,
+  and ending the namespace on exit with no supervisor process retained);
+  every row without an isolated PID namespace (`Linux OS`, `darwin OS`,
+  `Windows OS`, and all `Minimal` rows) refuses `AsInit` upfront with
+  `ErrUndeliverable`.
 - **No orphans, to the strongest tie the host affords.** Two triggers,
   two strengths. On *context cancellation* the caller's code runs and
   issues the strongest kill the host holds: the PID namespace or Job
@@ -319,7 +347,7 @@ independent by design.
 
 | Platform + host condition | Mechanism set (applied whole) | Tier |
 |---|---|---|
-| linux, unprivileged user namespaces available | namespaces (user, mount, pid, uts, ipc; net unless granted); under a `Root`, pivoted read-only `nodev` root repeating locked mount flags, and without a `Root`, private host mount tree remounted read-only and `nodev` throughout (repeating locked mount flags) except `ReadWrite` grants and the rendezvous directory, with the sandbox's isolated read-only PID-namespace `/proc` and minimal read-only `/dev` mounted in both modes; capability drop, seccomp holding for every syscall ABI the kernel exposes (a foreign-ABI call is killed, never let through unfiltered), `no_new_privs`, cgroup-or-rlimit bounds | `Strong` |
+| linux, unprivileged user namespaces available | namespaces (user, mount, pid, uts, ipc; net unless granted) in a fresh session (`setsid`); under a `Root`, pivoted read-only `nodev` root repeating locked mount flags, and without a `Root`, private host mount tree remounted read-only and `nodev` throughout (repeating locked mount flags) except `ReadWrite` grants and the rendezvous directory, with the sandbox's isolated read-only PID-namespace `/proc` and minimal read-only `/dev` mounted in both modes; capability drop, seccomp holding for every syscall ABI the kernel exposes (a foreign-ABI call is killed, never let through unfiltered), `no_new_privs`, PID-1 orphan-reaping init supervising the non-init payload in its own session and cgroup by default (or direct PID-1 exec when `AsInit` is true), cgroup-or-rlimit bounds | `Strong` |
 | linux, user namespaces unavailable, Landlock available | Landlock filesystem allowlist over the world at its host paths (`Root` or `/` read and execute, the five standard `/dev` pseudo-devices read/write, `ReadOnly` grants read and execute, and `ReadWrite` grants and the rendezvous directory read-write), seccomp network denial at the socket (Landlock ABI 4's TCP restrictions are supplementary, never the sole arm — UDP and raw sockets stay open without seccomp; an ABI that also multiplexes the socket calls through `socketcall` refuses that route whole, the local family reached by the direct calls), Landlock's IPC scoping where the kernel has it (ABI 6), `no_new_privs`, cgroup-or-rlimit bounds; static entrypoints only under a `Root` — an ELF the kernel loads whole, native, with no interpreter; under a `Root`, a script, a dynamically linked executable, or a file the check cannot read is refused, while without a `Root` dynamic executables and host scripts load normally | `OS` |
 | darwin, Seatbelt available (`sandbox-exec` applies a profile) | Seatbelt profile: under a `Root`, nothing by default but the platform's execution substrate as Apple's own `system.sb` states it (dyld, the system libraries and frameworks, the services every process reaches, name resolution not among them) less the one place it lets a process create files (`/cores`), the tree read, mapped and executed at its host path so an entrypoint may load the tree's own libraries and execute a sibling of the tree, the calling binary read and executed (its second stage runs under the profile before the payload: an exposure of that binary's bytes and its execution to the payload), grants read, mapped and executed as on the Linux `OS` row and read-write ones written, the rendezvous directory read and written with unix sockets within it alone, the network by address where granted, the platform's name resolution with it (a unix socket elsewhere on the host is not the network); the entrypoint an executable Mach-O image for the machine — the machine being the one the calling binary runs for; an image for another machine the host could translate is refused all the same — whose dynamic linker, libraries and run paths are the substrate's or relative to the image and which sets no loader environment, a script or an image linked at an image-absolute path refused; a grant's two spellings of one directory (a firmlink's, a case variant's) judged one, by identity as everywhere; without a `Root`, the host's readable view allowed with `file-write*` denied everywhere except `file-write-data` on `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/dtracehelper`, and `file-write*` on `ReadWrite` grants and the rendezvous directory (`ReadOnly` grants accepted and kept read-only, no ancestor being writable to rename, and refused if overlapping any writable substrate device), and when the network is not granted, network denied at the socket while unix sockets and the platform's mach services (name resolution among them) stay reachable as a row without namespaces leaves IPC (creating a new unix socket file still requiring a writable directory); the profile matching the kernel's own spelling of every path; rlimit bounds with the watchdog behind them | `OS` |
 | windows, an AppContainer available (the platform makes a profile for the user) | an AppContainer of the run's own: a package identity the payload's process carries, which reaches nothing the platform does not grant every package (the system's own files and services) or the run's grants do not name — the entrypoint's own directory read and executed (the platform loads a program's libraries from beside it), each grant read and executed and read-write ones written, the rendezvous directory read and written, each carrying an entry for the run's identity in its security descriptor for the run's duration — the one platform where presenting the world writes the entries' descriptors, which the sandbox serializes across processes in the session (recovering cleanly from an abandoned holder if a peer process dies mid-update); an entry the caller may not write to is an undeliverable grant, unless the platform already grants every package what the entry would (its own directories, the system's) — a read-write grant's entry carrying the data's writing and the entries' making, renaming and deleting, never the permissions or the owner; the run's identity drawn at random and never reused, so what a crashed run left behind serves no later one; the package's own directory, which the platform gives every package to write and deletes with the profile, the payload's temporary directory redirected into it; the network withheld unless granted, when the internet and the private network open as client and server — never an address of the host's own, loopback or interface, which the platform keeps from every package short of an administrator's exemption; the launch demanding `LOCALAPPDATA` and the platform's own libraries resolving their paths from `SystemRoot`, both carried from the host where the stated environment lacks them, the launch adding the temporary directory's two variables redirected into the package's directory; under a `Root`, the tree read and executed at its host path, its entries' descriptors carrying the run's identity as a grant's do (a tree whose descriptors the caller cannot write is undeliverable unless the platform grants every package what the tree's grant would; its contents never written), the entrypoint and the working directory, paths in the tree, resolved as the platform resolves any — a link in the tree followed on the host, one leading out of the tree refused — and grants and the rendezvous directory at their host paths with no entry in the tree; the entrypoint, under a `Root` or not, a PE executable image, a library, a script or a file of another format refused before anything runs; the tree, each granted entry and every entry beneath them held, by the platform's own access check for the run's identity, to allowing what the grant carries (an entry's deleting, by its directory) — one that does not (a protected descriptor, which inherits nothing; a denying entry the run's user or one of its groups matches (everyone among them), the granted one's own ahead of the entry written for the run — the platform heeds no denial naming every package for a package's identity; a narrowed inheritance) is an undeliverable grant, and a directory the caller cannot list is unjudged, a refusal — a link or junction beneath leading where its target's own descriptor allows, the grant not reaching through it; no hostname, no open-file bound; Job Object bounds, every process of the run born into the Job and ended with its last handle | `OS` |
@@ -339,7 +367,7 @@ attributable, never silent. A `Minimal` selection accordingly
 guarantees exactly this much: bounds exist by the strongest
 accounting the platform affords, kernel-enforced where it has one,
 and their accounting is reported — it grades nothing else, so it refuses every
-intent only a security boundary delivers (`Root`, `Hostname`, a denied
+intent only a security boundary delivers (`Root`, `Hostname`, `AsInit`, a denied
 network, a read-only grant), and a `Spec` stating no `Limits` leaves
 it nothing to apply and is refused too (`ErrUndeliverable`). A host
 reaching only `Minimal` runs only if `MinTier` admits it; a platform

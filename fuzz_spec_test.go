@@ -10,10 +10,10 @@ import (
 )
 
 func FuzzSpecValidation(f *testing.F) {
-	f.Add("/bin/true", "/tmp", "", "box", "/tmp", uint8(0), uint8(0), uint64(0), false)
-	f.Add("relative", "", "/root", "toolong"+string(make([]byte, 70)), "/g", uint8(1), uint8(1), uint64(1<<62), true)
-	f.Add("", "", "", "", "", uint8(99), uint8(99), uint64(10), true)
-	f.Fuzz(func(t *testing.T, execPath, workDir, root, hostname, grantPath string, minTier, access uint8, cpuSec uint64, network bool) {
+	f.Add("/bin/true", "/tmp", "", "box", "/tmp", uint8(0), uint8(0), uint64(0), false, false)
+	f.Add("relative", "", "/root", "toolong"+string(make([]byte, 70)), "/g", uint8(1), uint8(1), uint64(1<<62), true, true)
+	f.Add("", "", "", "", "", uint8(99), uint8(99), uint64(10), true, false)
+	f.Fuzz(func(t *testing.T, execPath, workDir, root, hostname, grantPath string, minTier, access uint8, cpuSec uint64, network, asInit bool) {
 		if len(execPath)+len(workDir)+len(root)+len(hostname)+len(grantPath) > 4<<10 {
 			return
 		}
@@ -22,6 +22,7 @@ func FuzzSpecValidation(f *testing.F) {
 			WorkDir:  workDir,
 			Root:     root,
 			Hostname: hostname,
+			AsInit:   asInit,
 			Network:  network,
 			MinTier:  Isolation(minTier),
 			Limits:   Limits{CPUSeconds: cpuSec},
@@ -61,7 +62,7 @@ func FuzzSpecValidation(f *testing.F) {
 		minErr := minimalRefuses(spec, func(what string) error {
 			return fmt.Errorf("%w: %s", ErrUndeliverable, what)
 		})
-		if (root != "" || hostname != "" || !network || (grantPath != "" && Access(access) == ReadOnly) || spec.Limits == (Limits{})) && !errors.Is(minErr, ErrUndeliverable) {
+		if (root != "" || hostname != "" || asInit || !network || (grantPath != "" && Access(access) == ReadOnly) || spec.Limits == (Limits{})) && !errors.Is(minErr, ErrUndeliverable) {
 			t.Fatalf("minimalRefuses failed to refuse undeliverable spec %+v: %v", spec, minErr)
 		}
 	})

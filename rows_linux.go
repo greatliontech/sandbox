@@ -52,6 +52,9 @@ func (r row) refuses(spec Spec) error {
 		if spec.Hostname != "" {
 			return undeliverable("presents no hostname")
 		}
+		if spec.AsInit {
+			return undeliverable("has no PID namespace to run as PID 1")
+		}
 		return nil
 	}
 	if r.tier != Minimal {
@@ -250,6 +253,7 @@ func sysProcAttr(r row, network bool) *syscall.SysProcAttr {
 		attr.Setpgid = true
 		return attr
 	}
+	attr.Setsid = true
 	attr.Cloneflags = cloneFlags(network)
 	attr.UidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}}
 	attr.GidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}}

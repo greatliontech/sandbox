@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -108,6 +109,397 @@ func main() {
 			fmt.Printf("%s=%v\n", p, errno(os.WriteFile(p, []byte("ok"), 0o644)))
 		}
 		return
+	case "session":
+		pgid, _ := unix.Getpgid(0)
+		sid, _ := unix.Getsid(0)
+		fmt.Printf("pid=%d\nppid=%d\npgid=%d\nsid=%d\n", os.Getpid(), os.Getppid(), pgid, sid)
+		return
+	case "kill-pgrp-zero":
+		_ = syscall.Kill(0, syscall.SIGKILL)
+		fmt.Println("survived-kill0=true")
+		return
+	case "check-big":
+		fmt.Printf("big-env=%d\nbig-arg=%d\n", len(os.Getenv("BIG_PAYLOAD")), len(arg(2)))
+		return
+	case "inspect-pid1-and-fds":
+		rawFDDir, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			fmt.Printf("self-extra-fds=open-err:%v\n", err)
+			return
+		}
+		dirFDName := fmt.Sprintf("%d", rawFDDir)
+		var dbuf [2048]byte
+		var fdNames []string
+		for {
+			n, derr := unix.ReadDirent(rawFDDir, dbuf[:])
+			if errors.Is(derr, syscall.EINTR) {
+				continue
+			}
+			if derr != nil || n <= 0 {
+				break
+			}
+			_, _, fdNames = unix.ParseDirent(dbuf[:n], -1, fdNames)
+		}
+		_ = syscall.Close(rawFDDir)
+		extraFDs := 0
+		for _, nm := range fdNames {
+			if nm == "0" || nm == "1" || nm == "2" || nm == dirFDName {
+				continue
+			}
+			fdNum, cerr := strconv.Atoi(nm)
+			if cerr != nil {
+				extraFDs++
+				continue
+			}
+			// Any descriptor leaked across execve has FD_CLOEXEC cleared
+			// (the kernel closes every FD_CLOEXEC descriptor on execve),
+			// whereas Go's own os.init netpoller descriptors created inside
+			// this binary carry FD_CLOEXEC.
+			fl, ferr := unix.FcntlInt(uintptr(fdNum), unix.F_GETFD, 0)
+			if ferr != nil || fl&unix.FD_CLOEXEC == 0 {
+				extraFDs++
+			}
+		}
+		fmt.Printf("self-extra-fds=%d\n", extraFDs)
+
+		isPermDenied := func(e error) bool {
+			return errors.Is(e, syscall.EACCES) || errors.Is(e, syscall.EPERM)
+		}
+		pid1FDsBlocked := true
+		fdEnts, errFD := os.ReadDir("/proc/1/fd")
+		if errFD != nil {
+			pid1FDsBlocked = isPermDenied(errFD)
+		} else if len(fdEnts) == 0 {
+			pid1FDsBlocked = false
+		} else {
+			for _, fe := range fdEnts {
+				p := "/proc/1/fd/" + fe.Name()
+				_, lerr := os.Readlink(p)
+				fr, rerr := os.OpenFile(p, os.O_RDONLY, 0)
+				if fr != nil {
+					_ = fr.Close()
+				}
+				fw, werr := os.OpenFile(p, os.O_WRONLY, 0)
+				if fw != nil {
+					_ = fw.Close()
+				}
+				if !isPermDenied(lerr) || !isPermDenied(rerr) || !isPermDenied(werr) {
+					pid1FDsBlocked = false
+					break
+				}
+			}
+		}
+		_, errExeLink := os.Readlink("/proc/1/exe")
+		fExe, errExeOpen := os.Open("/proc/1/exe")
+		if fExe != nil {
+			_ = fExe.Close()
+		}
+		_, errMaps := os.ReadDir("/proc/1/map_files")
+		fMem, errMem := os.Open("/proc/1/mem")
+		if fMem != nil {
+			_ = fMem.Close()
+		}
+		_, errRoot := os.Readlink("/proc/1/root")
+		_, errCwd := os.Readlink("/proc/1/cwd")
+		blocked := pid1FDsBlocked &&
+			isPermDenied(errExeLink) &&
+			isPermDenied(errExeOpen) &&
+			isPermDenied(errMaps) &&
+			isPermDenied(errMem) &&
+			isPermDenied(errRoot) &&
+			isPermDenied(errCwd)
+		fmt.Printf("pid1-dumpable-blocked=%v\n", blocked)
+		if !blocked {
+			fmt.Printf("pid1-dumpable-detail=fds:%v(dir:%v),exelink:%v,exeopen:%v,maps:%v,mem:%v,root:%v,cwd:%v\n",
+				pid1FDsBlocked, errFD, errExeLink, errExeOpen, errMaps, errMem, errRoot, errCwd)
+		}
+
+		tids, err := os.ReadDir("/proc/1/task")
+		if err != nil || len(tids) < 2 {
+			fmt.Printf("pid1-all-threads-hardened=false task-err=%v count=%d\n", err, len(tids))
+			return
+		}
+		allHardened := true
+		for _, te := range tids {
+			stBytes, rerr := os.ReadFile("/proc/1/task/" + te.Name() + "/status")
+			if rerr != nil {
+				allHardened = false
+				break
+			}
+			wantFields := map[string]string{
+				"CapInh:":     "0000000000000000",
+				"CapPrm:":     "0000000000000000",
+				"CapEff:":     "0000000000000000",
+				"CapBnd:":     "0000000000000000",
+				"CapAmb:":     "0000000000000000",
+				"NoNewPrivs:": "1",
+				"Seccomp:":    "2",
+			}
+			seen := 0
+			for _, line := range strings.Split(string(stBytes), "\n") {
+				parts := strings.Fields(line)
+				if len(parts) >= 2 {
+					if want, ok := wantFields[parts[0]]; ok {
+						if parts[1] != want {
+							allHardened = false
+						}
+						seen++
+					}
+				}
+			}
+			if seen != len(wantFields) {
+				allHardened = false
+			}
+		}
+		fmt.Printf("pid1-all-threads-hardened=%v\n", allHardened)
+		return
+	case "signal-init":
+		type rawSigqueueInfo struct {
+			signo int32
+			errno int32
+			code  int32
+			_     [116]byte
+		}
+		proc1FD, proc1Err := unix.Open("/proc/1", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if proc1Err != nil {
+			fmt.Printf("signal-init-open-proc1-err=%v\n", proc1Err)
+			os.Exit(2)
+		}
+		for _, sig := range []syscall.Signal{
+			syscall.SIGTERM,
+			syscall.SIGINT,
+			syscall.SIGHUP,
+			syscall.SIGQUIT,
+			syscall.SIGABRT,
+			syscall.SIGILL,
+			syscall.SIGTRAP,
+			syscall.SIGBUS,
+			syscall.SIGFPE,
+			syscall.SIGSEGV,
+			syscall.SIGSTKFLT,
+			syscall.SIGSYS,
+			syscall.SIGUSR1,
+			syscall.SIGUSR2,
+			syscall.SIGPIPE,
+			syscall.SIGALRM,
+			syscall.SIGTSTP,
+			syscall.SIGURG,
+			syscall.Signal(34),
+		} {
+			if err := syscall.Kill(1, sig); err != nil {
+				_ = syscall.Close(proc1FD)
+				fmt.Printf("signal-init-kill-err=%v:%v\n", sig, err)
+				os.Exit(2)
+			}
+			si := rawSigqueueInfo{
+				signo: int32(sig),
+				code:  -1, // SI_QUEUE
+			}
+			if _, _, e1 := syscall.Syscall(unix.SYS_RT_SIGQUEUEINFO, 1, uintptr(sig), uintptr(unsafe.Pointer(&si))); e1 != 0 {
+				_ = syscall.Close(proc1FD)
+				fmt.Printf("signal-init-sigqueue-err=%v:%v\n", sig, e1)
+				os.Exit(2)
+			}
+			if _, _, e2 := syscall.Syscall6(unix.SYS_PIDFD_SEND_SIGNAL, uintptr(proc1FD), uintptr(sig), uintptr(unsafe.Pointer(&si)), 0, 0, 0); e2 != 0 && e2 != syscall.ENOSYS && e2 != syscall.EBADF && e2 != syscall.EINVAL {
+				_ = syscall.Close(proc1FD)
+				fmt.Printf("signal-init-pidfd-err=%v:%v\n", sig, e2)
+				os.Exit(2)
+			}
+		}
+		_ = syscall.Close(proc1FD)
+		time.Sleep(50 * time.Millisecond)
+		if err := syscall.Kill(1, 0); err != nil || os.Getppid() != 1 {
+			fmt.Printf("init-survived=false err=%v ppid=%d\n", err, os.Getppid())
+			os.Exit(3)
+		}
+		fmt.Println("init-survived=true")
+		os.Exit(42)
+	case "exact-nproc":
+		budget, err := strconv.Atoi(arg(2))
+		if err != nil || budget <= 0 {
+			fmt.Printf("exact-nproc=bad-budget:%q\n", arg(2))
+			os.Exit(2)
+		}
+		t0, err0 := os.ReadDir("/proc/1/task")
+		time.Sleep(60 * time.Millisecond)
+		t1, err1 := os.ReadDir("/proc/1/task")
+		if err0 != nil || err1 != nil || len(t0) == 0 || len(t0) != len(t1) {
+			fmt.Printf("init-tasks-stable=false t0=%d(%v) t1=%d(%v)\n", len(t0), err0, len(t1), err1)
+			os.Exit(2)
+		}
+		fmt.Println("init-tasks-stable=true")
+		selfEnts, serr := os.ReadDir("/proc/self/task")
+		if serr != nil || len(selfEnts) == 0 || len(selfEnts) >= budget {
+			fmt.Printf("exact-nproc=bad-self-tasks:%d(%v)\n", len(selfEnts), serr)
+			os.Exit(2)
+		}
+		wantAllowed := budget - len(selfEnts)
+		ts := unix.Timespec{Nsec: 250_000_000}
+		var childPids []int
+		allAllowedOK := true
+		for i := 0; i < wantAllowed; i++ {
+			r1, _, e1 := syscall.RawSyscall6(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0)
+			if e1 != 0 {
+				allAllowedOK = false
+				break
+			}
+			if r1 == 0 {
+				syscall.RawSyscall(unix.SYS_NANOSLEEP, uintptr(unsafe.Pointer(&ts)), 0, 0)
+				syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
+			}
+			childPids = append(childPids, int(r1))
+		}
+		rExtra, _, eExtra := syscall.RawSyscall6(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0)
+		if eExtra == 0 && rExtra == 0 {
+			syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
+		}
+		if eExtra == 0 && rExtra > 0 {
+			childPids = append(childPids, int(rExtra))
+		}
+		for _, pid := range childPids {
+			var ws syscall.WaitStatus
+			_, _ = syscall.Wait4(pid, &ws, 0, nil)
+		}
+		fmt.Printf("all-allowed-ok=%v\n", allAllowedOK)
+		fmt.Printf("extra-refused-eagain=%v\n", eExtra == syscall.EAGAIN)
+		return
+	case "orphan-clone-middle":
+		ts := unix.Timespec{Nsec: 30_000_000}
+		r1, _, e1 := syscall.RawSyscall6(syscall.SYS_CLONE, 0, 0, 0, 0, 0, 0)
+		if e1 != 0 {
+			os.Exit(2)
+		}
+		if r1 == 0 {
+			syscall.RawSyscall(unix.SYS_NANOSLEEP, uintptr(unsafe.Pointer(&ts)), 0, 0)
+			syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
+		}
+		fmt.Printf("clone-pid=%d\n", r1)
+		os.Stdout.Sync()
+		os.Exit(0)
+	case "orphan-clone-nosigchld":
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			fmt.Printf("clone-nosigchld-reaped=pipe-err:%v\n", err)
+			return
+		}
+		nullF, _ := os.OpenFile("/dev/null", os.O_RDWR, 0)
+		mid, err := os.StartProcess(os.Args[0], []string{os.Args[0], "orphan-clone-middle"}, &os.ProcAttr{
+			Files: []*os.File{nullF, wPipe, nullF},
+		})
+		_ = wPipe.Close()
+		if nullF != nil {
+			_ = nullF.Close()
+		}
+		if err != nil {
+			_ = rPipe.Close()
+			fmt.Printf("clone-nosigchld-reaped=start-err:%v\n", err)
+			return
+		}
+		var buf [64]byte
+		n, _ := rPipe.Read(buf[:])
+		_ = rPipe.Close()
+		_, _ = mid.Wait()
+		line := strings.TrimSpace(string(buf[:n]))
+		gpid := strings.TrimPrefix(line, "clone-pid=")
+		if gpid == "" || gpid == line {
+			fmt.Printf("clone-nosigchld-reaped=bad-pid:%q\n", line)
+			return
+		}
+		reaped := false
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, serr := os.Stat("/proc/" + gpid); errors.Is(serr, os.ErrNotExist) {
+				reaped = true
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		fmt.Printf("clone-nosigchld-reaped=%v\n", reaped)
+		return
+	case "orphan-middle":
+		mode := arg(2)
+		if mode == "" {
+			mode = "sleep"
+		}
+		p, err := os.StartProcess(os.Args[0], []string{os.Args[0], mode}, &os.ProcAttr{
+			Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+		})
+		if err != nil {
+			os.Exit(2)
+		}
+		_ = p.Release()
+		os.Exit(0)
+	case "orphan-reap":
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			fmt.Printf("orphan-reaped=pipe-err:%v\n", err)
+			return
+		}
+		nullF, _ := os.OpenFile("/dev/null", os.O_RDWR, 0)
+		mid, err := os.StartProcess(os.Args[0], []string{os.Args[0], "orphan-middle", "sleep"}, &os.ProcAttr{
+			Files: []*os.File{nullF, wPipe, nullF},
+			Sys:   &syscall.SysProcAttr{Setpgid: true},
+		})
+		_ = wPipe.Close()
+		if nullF != nil {
+			_ = nullF.Close()
+		}
+		if err != nil {
+			_ = rPipe.Close()
+			fmt.Printf("orphan-reaped=start-err:%v\n", err)
+			return
+		}
+		pgid := mid.Pid
+		_, _ = mid.Wait()
+		_ = rPipe.Close()
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		reaped := false
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			kerr := syscall.Kill(-pgid, 0)
+			if errors.Is(kerr, syscall.ESRCH) {
+				reaped = true
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		fmt.Printf("orphan-reaped=%v\n", reaped)
+		return
+	case "orphan-as-init":
+		nullF, _ := os.OpenFile("/dev/null", os.O_RDWR, 0)
+		mid, err := os.StartProcess(os.Args[0], []string{os.Args[0], "orphan-middle", "idle"}, &os.ProcAttr{
+			Files: []*os.File{nullF, nullF, nullF},
+			Sys:   &syscall.SysProcAttr{Setpgid: true},
+		})
+		if nullF != nil {
+			_ = nullF.Close()
+		}
+		if err != nil {
+			fmt.Printf("adopted-reaped=start-err:%v\n", err)
+			return
+		}
+		midPid := mid.Pid
+		_, _ = mid.Wait()
+		var ws syscall.WaitStatus
+		wpid, werr := syscall.Wait4(-1, &ws, 0, nil)
+		fmt.Printf("adopted-reaped=%v\n", werr == nil && wpid > 0 && wpid != midPid)
+		return
+	case "stdio-close":
+		gate := arg(2)
+		fmt.Println("stdio-ready")
+		_ = os.Stdout.Sync()
+		_ = os.Stdout.Close()
+		_ = os.Stderr.Close()
+		_ = syscall.Close(1)
+		_ = syscall.Close(2)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(gate); err == nil {
+				os.Exit(0)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		os.Exit(3)
 	}
 	ro, rw, run, tree, abstract := arg(1), arg(2), arg(3), arg(4), arg(5)
 

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -118,16 +119,19 @@ func TestLinuxSmallMaxFilesOnOSRow(t *testing.T) {
 }
 
 // TestLinuxLargeInitConfigDoesNotDeadlock verifies that an init config
-// exceeding the 64 KiB Linux pipe buffer streams cleanly without
-// deadlocking launchInit.
+// exceeding the 64 KiB Linux pipe buffer streams cleanly through both
+// launchInit and supervised Strong's stage-2 pipe without deadlocking
+// or truncating environment variables or arguments.
 func TestLinuxLargeInitConfigDoesNotDeadlock(t *testing.T) {
 	requireTree(t)
-	bigVal := strings.Repeat("x", 96<<10)
+	bigEnv := strings.Repeat("x", 96<<10)
+	bigArg := strings.Repeat("y", 72<<10)
 	var out bytes.Buffer
 	sb, err := New(Spec{
 		Exec:   "/world",
+		Args:   []string{"check-big", bigArg},
 		Root:   worldTree,
-		Env:    []string{"BIG_PAYLOAD=" + bigVal},
+		Env:    []string{"BIG_PAYLOAD=" + bigEnv},
 		Stdout: &out,
 		Stderr: &out,
 	})
@@ -137,7 +141,11 @@ func TestLinuxLargeInitConfigDoesNotDeadlock(t *testing.T) {
 	startOrSkip(t, sb)
 	es, err := sb.Wait()
 	if err != nil || es.Code != 0 {
-		t.Fatalf("Wait = %+v, %v", es, err)
+		t.Fatalf("Wait = %+v, %v (out=%q)", es, err, out.String())
+	}
+	f := facts(out.String())
+	if f["big-env"] != strconv.Itoa(len(bigEnv)) || f["big-arg"] != strconv.Itoa(len(bigArg)) {
+		t.Fatalf("large config facts = %v, want big-env=%d big-arg=%d", f, len(bigEnv), len(bigArg))
 	}
 }
 

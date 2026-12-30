@@ -3,18 +3,25 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"debug/elf"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/greatliontech/sandbox/internal/nslinux"
 	"github.com/greatliontech/sandbox/internal/rlimit"
@@ -29,15 +36,20 @@ import (
 type initConfig struct {
 	initCommon
 	Hostname  string `json:"hostname,omitempty"`
+	AsInit    bool   `json:"as_init,omitempty"`
 	Root      string `json:"root,omitempty"`
 	StageRoot bool   `json:"stage_root,omitempty"`
 	Binds     []bind `json:"binds,omitempty"`
 	// LateRlimits and PidsMax land right before exec: the process-count
 	// and address-space bounds that fit the payload do not fit the
 	// multithreaded init and its runtime's reservations.
-	LateRlimits []rlimit.Limit `json:"late_rlimits,omitempty"`
-	PidsMaxFile string         `json:"pids_max_file,omitempty"`
-	PidsMax     uint64         `json:"pids_max,omitempty"`
+	LateRlimits     []rlimit.Limit `json:"late_rlimits,omitempty"`
+	PidsMaxFile     string         `json:"pids_max_file,omitempty"`
+	PidsMax         uint64         `json:"pids_max,omitempty"`
+	SigFD           int            `json:"sig_fd,omitempty"`
+	ExitFD          int            `json:"exit_fd,omitempty"`
+	PayloadCgroupFD int            `json:"payload_cgroup_fd,omitempty"`
+	MeasureCPU      bool           `json:"measure_cpu,omitempty"`
 	// Landlock is the OS row's allowlist over the world at its host
 	// paths, its rights those of ABI LandlockABI; DenyNetwork is that
 	// row's network denial.
@@ -47,9 +59,14 @@ type initConfig struct {
 }
 
 type linuxSandbox struct {
-	spec Spec
-	row  row // the row that ran; meaningful once cmd is set
-	cmd  *exec.Cmd
+	spec  Spec
+	row   row // the row that ran; meaningful once cmd is set
+	cmd   *exec.Cmd
+	exitR *os.File // non-nil when Strong PID-1 init supervises non-init payload
+
+	sigMu     sync.Mutex
+	sigFD     int  // >= 0 while supervised signal control socket is open
+	sigClosed bool // true once a supervised run's signal control socket has closed
 
 	mu       sync.Mutex // guards bounds, final, and cpuKills across Wait, release, Destroy, Stats
 	bounds   bounds
@@ -60,7 +77,7 @@ type linuxSandbox struct {
 }
 
 func newSandbox(spec Spec) (Sandbox, error) {
-	return &linuxSandbox{spec: spec}, nil
+	return &linuxSandbox{spec: spec, sigFD: -1}, nil
 }
 
 // selection is the one selection site: the host's facts and the row
@@ -124,14 +141,17 @@ func (s *linuxSandbox) Start(ctx context.Context) error {
 		return err
 	}
 
+	supervised := r.tier == Strong && !s.spec.AsInit
 	cfg := initConfig{
 		initCommon:  initCommon{Row: r.tier.String(), WorkDir: w.workDir, Rlimits: b.rlimits, Cmd: w.cmd, Args: s.spec.Args, Env: payloadEnv(s.spec)},
 		Hostname:    s.spec.Hostname,
+		AsInit:      s.spec.AsInit,
 		Root:        w.root,
 		StageRoot:   w.stageRoot,
 		Binds:       w.binds,
 		LateRlimits: b.late,
 		PidsMax:     b.pidsMax,
+		MeasureCPU:  b.cpu > 0,
 		Landlock:    w.landlock,
 		LandlockABI: facts.landlockABI,
 		DenyNetwork: r.tier == OS && !s.spec.Network,
@@ -146,38 +166,108 @@ func (s *linuxSandbox) Start(ctx context.Context) error {
 	cmd.Stdout = s.spec.Stdout
 	cmd.Stderr = s.spec.Stderr
 	cmd.SysProcAttr = sysProcAttr(r, s.spec.Network)
-	// Born bounded: the child is cloned straight into its cgroup, so
-	// no instruction of it runs unaccounted and nothing migrates
-	// later (rootless placement could not migrate across the
-	// delegation boundary anyway). The descriptor is closed once the
-	// clone has it.
+
+	sigHostFD := -1
+	var sigInit, exitR, exitW *os.File
+	closeSupervised := func() {
+		if sigInit != nil {
+			_ = sigInit.Close()
+			sigInit = nil
+		}
+		if sigHostFD >= 0 {
+			_ = syscall.Close(sigHostFD)
+			sigHostFD = -1
+		}
+		if exitW != nil {
+			_ = exitW.Close()
+			exitW = nil
+		}
+		if exitR != nil {
+			_ = exitR.Close()
+			exitR = nil
+		}
+	}
+	if supervised {
+		fds, serr := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+		if serr != nil {
+			return fail(fmt.Errorf("sandbox: signal socket: %w", serr))
+		}
+		sigHostFD = fds[0]
+		sigInit = os.NewFile(uintptr(fds[1]), "sandbox-sig-init")
+		exitR, exitW, err = os.Pipe()
+		if err != nil {
+			closeSupervised()
+			return fail(fmt.Errorf("sandbox: exit pipe: %w", err))
+		}
+		// launchInit prepends cfgR (3) and statusW (4).
+		cmd.ExtraFiles = append(cmd.ExtraFiles, sigInit)
+		cfg.SigFD = 4 + len(cmd.ExtraFiles)
+		cmd.ExtraFiles = append(cmd.ExtraFiles, exitW)
+		cfg.ExitFD = 4 + len(cmd.ExtraFiles)
+	}
+	// Born bounded: when PID 1 execs the payload directly, the init
+	// itself is cloned straight into its cgroup; when Strong's PID-1
+	// init stays alive to supervise the non-init payload, PID 1 remains
+	// outside the payload's cgroup (so its Go runtime threads and heap
+	// consume none of the payload's pids.max or memory.max) and clones
+	// the payload stage straight into cgroupFD instead.
 	var cgroupFD *os.File
 	if b.cgroup != nil {
 		cgroupFD, err = b.cgroup.OpenFD()
 		if err != nil {
+			closeSupervised()
 			return fail(err)
 		}
-		cmd.SysProcAttr.UseCgroupFD = true
-		cmd.SysProcAttr.CgroupFD = int(cgroupFD.Fd())
+		if supervised {
+			cmd.ExtraFiles = append(cmd.ExtraFiles, cgroupFD)
+			cfg.PayloadCgroupFD = 4 + len(cmd.ExtraFiles)
+		} else {
+			cmd.SysProcAttr.UseCgroupFD = true
+			cmd.SysProcAttr.CgroupFD = int(cgroupFD.Fd())
+		}
 	}
 	started := func() error {
+		if sigInit != nil {
+			runtime.KeepAlive(sigInit)
+			_ = sigInit.Close()
+			sigInit = nil
+		}
+		if exitW != nil {
+			runtime.KeepAlive(exitW)
+			_ = exitW.Close()
+			exitW = nil
+		}
 		if cgroupFD != nil {
 			runtime.KeepAlive(cgroupFD)
 			cgroupFD.Close()
+			cgroupFD = nil
 		}
 		return nil
 	}
 	err = startInit(ctx, r.tier, cmd, &cfg, started, func() { _ = killRun(r, b, cmd.Process) })
+	if sigInit != nil {
+		_ = sigInit.Close()
+		sigInit = nil
+	}
+	if exitW != nil {
+		_ = exitW.Close()
+		exitW = nil
+	}
 	if cgroupFD != nil {
 		cgroupFD.Close() // a start that never ran started
 	}
 	if err != nil {
+		closeSupervised()
 		return fail(err)
 	}
 	s.mu.Lock()
 	s.bounds = b
 	s.mu.Unlock()
+	s.sigMu.Lock()
+	s.sigFD = sigHostFD
+	s.sigMu.Unlock()
 	s.cmd = cmd
+	s.exitR = exitR
 	s.row = r
 	return nil
 }
@@ -651,13 +741,46 @@ func (s *linuxSandbox) Wait() (ExitStatus, error) {
 	// bound on the process alone, never counts.
 	var own time.Duration
 	var ownErr error
+	var status ExitStatus
+	var err error
 	s.mu.Lock()
 	cpuLimit := s.bounds.cpu
 	s.mu.Unlock()
-	if cpuLimit > 0 {
-		own, ownErr = zombieCPUTime(s.cmd.Process.Pid)
+	if s.exitR != nil {
+		waitErr := s.cmd.Wait()
+		s.closeSigFD()
+		var frame [16]byte
+		n, _ := io.ReadFull(s.exitR, frame[:])
+		_ = s.exitR.Close()
+		switch {
+		case n == len(frame) && frame[0] == 1:
+			ws := syscall.WaitStatus(binary.LittleEndian.Uint32(frame[4:8]))
+			status = exitStatusFromWaitStatus(ws)
+			if frame[1] == 1 {
+				own = time.Duration(binary.LittleEndian.Uint64(frame[8:16]))
+			} else {
+				ownErr = errors.New("payload CPU clock unavailable")
+			}
+		case n == len(frame) && frame[0] == 2:
+			err = syscall.Errno(binary.LittleEndian.Uint32(frame[4:8]))
+		default:
+			ownErr = errors.New("init ended before payload exit report")
+			initStatus, rerr := reaped(s.cmd, waitErr)
+			switch {
+			case rerr != nil:
+				err = rerr
+			case initStatus.Signaled:
+				status = initStatus
+			default:
+				err = fmt.Errorf("sandbox: supervisor init exited (%d) without reporting payload status", initStatus.Code)
+			}
+		}
+	} else {
+		if cpuLimit > 0 {
+			own, ownErr = zombieCPUTime(s.cmd.Process.Pid)
+		}
+		status, err = reaped(s.cmd, s.cmd.Wait())
 	}
-	status, err := reaped(s.cmd, s.cmd.Wait())
 	if err != nil {
 		s.outcome.end(ExitStatus{}, err)
 		return ExitStatus{}, errors.Join(err, s.outcome.release(s.release))
@@ -705,11 +828,75 @@ func (s *linuxSandbox) release() error {
 	return nil
 }
 
+func (s *linuxSandbox) closeSigFD() {
+	s.sigMu.Lock()
+	if s.sigFD >= 0 {
+		_ = syscall.Close(s.sigFD)
+		s.sigFD = -1
+		s.sigClosed = true
+	}
+	s.sigMu.Unlock()
+}
+
 func (s *linuxSandbox) Signal(sig os.Signal) error {
 	if s.cmd == nil || s.cmd.Process == nil {
 		return errors.New("sandbox: not started")
 	}
-	return s.cmd.Process.Signal(sig)
+	s.sigMu.Lock()
+	sfd := s.sigFD
+	closed := s.sigClosed
+	s.sigMu.Unlock()
+	if !closed && sfd < 0 {
+		return s.cmd.Process.Signal(sig)
+	}
+	sysSig, ok := sig.(syscall.Signal)
+	if !ok {
+		return errors.New("os: unsupported signal type")
+	}
+	s.sigMu.Lock()
+	defer s.sigMu.Unlock()
+	if s.sigClosed || s.sigFD < 0 {
+		return os.ErrProcessDone
+	}
+	var req [4]byte
+	binary.LittleEndian.PutUint32(req[:], uint32(int32(sysSig)))
+	for {
+		_, err := syscall.Write(s.sigFD, req[:])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		break
+	}
+	var resp [4]byte
+	for {
+		n, err := syscall.Read(s.sigFD, resp[:])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, syscall.ECONNRESET) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		if n != len(resp) {
+			return os.ErrProcessDone
+		}
+		errno := syscall.Errno(int32(binary.LittleEndian.Uint32(resp[:])))
+		if errno == 0 {
+			return nil
+		}
+		if errno == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return errno
+	}
 }
 
 // Destroy tears the sandbox down: kills the process if it still
@@ -815,6 +1002,13 @@ func composeInit() (execPlan, error) {
 		// does not know is a protocol fault, never a row to run.
 		return execPlan{}, fmt.Errorf("unknown row %q", cfg.Row)
 	}
+	if strong && !cfg.AsInit {
+		return execPlan{
+			Run: func(status *os.File) {
+				runSupervisedInit(status, cfg)
+			},
+		}, nil
+	}
 
 	// The cgroup's pids.max is opened while the host view is still
 	// writable and written last (see initConfig.PidsMaxFile). On the
@@ -887,6 +1081,7 @@ func composeInit() (execPlan, error) {
 			return execPlan{}, err
 		}
 	}
+	markCloexecFrom(3)
 	// Hand off pids.max to execPayload so it is written only after
 	// runtime.LockOSThread and prepareExec heap allocations complete:
 	// from that write to execve nothing forks or spawns a thread.
@@ -1008,9 +1203,1024 @@ func composeWorld(cfg initConfig) error {
 	return nslinux.RemountHostReadOnly(writable, readOnly, "/proc/self/mountinfo")
 }
 
-// runStage is the second stage of a staged plan, which no Linux row
-// uses: an init reaching it is the protocol breached.
+const (
+	stageSupReadyFD  = 5
+	stageWorldDoneFD = 6
+	stageBarrierFD   = 7
+	stageExecAckFD   = 8
+
+	envSupervisorChild = "_SANDBOX_SUPERVISOR_CHILD"
+	envSupervisorFDs   = "_SANDBOX_SUPERVISOR_FDS"
+	minRelocatedFD     = stageExecAckFD + 1 // strictly above fixed 0..8 stage slots
+	direntNameStart    = 19                 // offsetof(linux_dirent64, d_name) across Linux UAPI
+)
+
+func initStageEnv(hasStatus bool) []string {
+	env := []string{envInit + "=2", envInitFD + "=3"}
+	if hasStatus {
+		env = append(env, envStatusFD+"=4")
+	}
+	return env
+}
+
+func supervisorExecEnv(childPid, sigFD, exitFD, supReadyW, worldDoneR, barrierW, execAckR int) []string {
+	return []string{
+		envInit + "=2",
+		envSupervisorChild + "=" + strconv.Itoa(childPid),
+		envSupervisorFDs + "=" + fmt.Sprintf("%d,%d,%d,%d,%d,%d", sigFD, exitFD, supReadyW, worldDoneR, barrierW, execAckR),
+	}
+}
+
+func parseSupervisorFDs(raw string) (sigFD, exitFD, supReadyW, worldDoneR, barrierW, execAckR int, ok bool) {
+	parts := strings.Split(raw, ",")
+	if len(parts) != 6 {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	var vals [6]int
+	for i, p := range parts {
+		v, err := strconv.Atoi(p)
+		if err != nil {
+			return 0, 0, 0, 0, 0, 0, false
+		}
+		vals[i] = v
+	}
+	if vals[2] <= 2 || vals[3] <= 2 || vals[4] <= 2 || vals[5] <= 2 {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], true
+}
+
+// runStage dispatches the two roles that re-exec under _SANDBOX_INIT=2
+// on supervised Linux Strong:
+//   - When envSupervisorChild is set, PID 1 has already dropped all
+//     capabilities, installed strongSeccompPolicy, and execed itself so
+//     the kernel's de_thread replaced every pre-hardening runtime/cgo
+//     thread with a zero-capability image; runSupervisorLoop seals
+//     dumpable=0 and supervises the payload until exit.
+//   - Otherwise, runPayloadStage executes in the non-init payload
+//     process (PID > 1, born into its own session and into the
+//     payload's cgroup), composes and pivots the shared mount namespace
+//     once PID 1 has finished loading its host interpreter, and applies
+//     the payload's working directory, capability drop, seccomp filter,
+//     cgroup pids.max, and per-process rlimits immediately before
+//     execing the target payload.
 func runStage() {
-	fmt.Fprintln(os.Stderr, "sandbox-init: no second stage on this platform")
+	if childStr := os.Getenv(envSupervisorChild); childStr != "" {
+		childPid, err := strconv.Atoi(childStr)
+		if err != nil || childPid <= 1 {
+			os.Exit(127)
+		}
+		runSupervisorLoop(childPid)
+		os.Exit(127)
+	}
+	runPayloadStage()
+}
+
+func runPayloadStage() {
+	for _, fd := range []int{stageSupReadyFD, stageWorldDoneFD, stageBarrierFD, stageExecAckFD} {
+		_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC)
+	}
+	status := statusPipe()
+
+	cfg, err := readInitConfig[initConfig]()
+	if err != nil {
+		for _, fd := range []int{stageSupReadyFD, stageWorldDoneFD, stageBarrierFD, stageExecAckFD} {
+			_ = syscall.Close(fd)
+		}
+		if status != nil {
+			_, _ = status.WriteString(formatStatusFailure(statusApplyFailed, err.Error(), err))
+			_ = status.Close()
+		}
+		os.Exit(127)
+	}
+
+	var pidsMax *os.File
+	worldOpen, barrierOpen, ackOpen := true, true, true
+	closeStageFDs := func() {
+		if pidsMax != nil {
+			_ = pidsMax.Close()
+			pidsMax = nil
+		}
+		if worldOpen {
+			_ = syscall.Close(stageWorldDoneFD)
+			worldOpen = false
+		}
+		if barrierOpen {
+			_ = syscall.Close(stageBarrierFD)
+			barrierOpen = false
+		}
+		if ackOpen {
+			_ = syscall.Close(stageExecAckFD)
+			ackOpen = false
+		}
+	}
+	failStage := func(ferr error) {
+		closeStageFDs()
+		if status != nil {
+			var intent intentError
+			if errors.As(ferr, &intent) {
+				_, _ = status.WriteString(formatStatusFailure(statusFailed, ferr.Error(), ferr))
+			} else {
+				_, _ = status.WriteString(formatStatusFailure(statusApplyFailed, ferr.Error(), ferr))
+			}
+			_ = status.Close()
+		} else {
+			fmt.Fprintln(os.Stderr, "sandbox-init:", ferr)
+		}
+		os.Exit(127)
+	}
+
+	_ = unix.Chdir("/")
+	var supBuf [1]byte
+	var sn int
+	for {
+		var rerr error
+		sn, rerr = syscall.Read(stageSupReadyFD, supBuf[:])
+		if !errors.Is(rerr, syscall.EINTR) {
+			break
+		}
+	}
+	_ = syscall.Close(stageSupReadyFD)
+	if sn != 1 || supBuf[0] != 'S' {
+		closeStageFDs()
+		if status != nil {
+			_ = status.Close()
+		}
+		os.Exit(127)
+	}
+
+	if cfg.Hostname != "" {
+		if err := syscall.Sethostname([]byte(cfg.Hostname)); err != nil {
+			failStage(fmt.Errorf("sethostname: %w", err))
+		}
+	}
+	if err := nslinux.PrivatizeMounts(); err != nil {
+		failStage(err)
+	}
+	if cfg.PidsMaxFile != "" {
+		pidsMax, err = nslinux.OpenDetachedWrite(cfg.PidsMaxFile)
+		if err != nil {
+			failStage(fmt.Errorf("process bound: %w", err))
+		}
+	}
+	if err := composeWorld(cfg); err != nil {
+		failStage(err)
+	}
+
+	worldTag := "N"
+	if cfg.MeasureCPU {
+		worldTag = "C"
+	}
+	if err := writeStatusFD(stageWorldDoneFD, worldTag); err != nil {
+		failStage(fmt.Errorf("stage world ack: %w", err))
+	}
+	worldOpen = false
+	_ = syscall.Close(stageWorldDoneFD)
+
+	var barrierFrame [9]byte
+	gn := 0
+	for gn < len(barrierFrame) {
+		n, rerr := syscall.Read(stageBarrierFD, barrierFrame[gn:])
+		if errors.Is(rerr, syscall.EINTR) {
+			continue
+		}
+		if n > 0 {
+			gn += n
+		}
+		if rerr != nil || n == 0 {
+			break
+		}
+	}
+	barrierOpen = false
+	_ = syscall.Close(stageBarrierFD)
+	if gn == 0 {
+		closeStageFDs()
+		if status != nil {
+			_ = status.Close()
+		}
+		os.Exit(127)
+	}
+	if gn != len(barrierFrame) || barrierFrame[0] != 'G' {
+		failStage(errors.New("supervisor failed after world composition"))
+	}
+	initTasks := binary.LittleEndian.Uint64(barrierFrame[1:9])
+
+	if err := unix.Chdir("/"); err != nil {
+		failStage(fmt.Errorf("chdir /: %w", err))
+	}
+	if cfg.WorkDir != "" {
+		if err := syscall.Chdir(cfg.WorkDir); err != nil {
+			failStage(intentError{fmt.Errorf("chdir %s: %w", cfg.WorkDir, err)})
+		}
+	}
+	if err := rlimit.Set(cfg.Rlimits); err != nil {
+		failStage(intentError{err})
+	}
+	if err := nslinux.DropAllCapabilities(); err != nil {
+		failStage(err)
+	}
+	if err := harden(strongSeccompPolicy); err != nil {
+		failStage(err)
+	}
+	markCloexecFrom(3)
+	handoffPids := pidsMax
+	pidsMax = nil
+	execPayload(status, execPlan{
+		Cmd:         cfg.Cmd,
+		Args:        cfg.Args,
+		Env:         cfg.Env,
+		Rlimits:     adjustSupervisedLateRlimits(cfg.LateRlimits, initTasks),
+		pidsMaxFile: handoffPids,
+		pidsMax:     cfg.PidsMax,
+		execAckFD:   stageExecAckFD,
+	})
+}
+
+type kernelSigaction struct {
+	handler  uintptr
+	flags    uintptr
+	restorer uintptr
+	mask     uint64
+}
+
+// resetSupervisorSignals restores SIG_DFL across PID 1's catchable
+// signals (with SIGPIPE set to SIG_IGN) while preserving Go's SIGURG
+// scheduler preemption handler and NPTL's real-time signals 32..33.
+// With SIG_DFL restored in kernel space, Linux's PID-namespace
+// SIGNAL_UNKILLABLE drops every intra-namespace fatal or stop signal
+// regardless of delivery syscall or si_code (including rt_sigqueueinfo
+// and pidfd_send_signal SI_QUEUE) without spawning os/signal threads.
+func resetSupervisorSignals() {
+	const (
+		sigDfl = uintptr(0)
+		sigIgn = uintptr(1)
+		maxSig = 64
+	)
+	for n := 1; n <= maxSig; n++ {
+		sig := syscall.Signal(n)
+		if sig == syscall.SIGKILL || sig == syscall.SIGSTOP || sig == syscall.SIGURG || n == 32 || n == 33 {
+			continue
+		}
+		h := sigDfl
+		if sig == syscall.SIGPIPE {
+			h = sigIgn
+		}
+		sa := kernelSigaction{handler: h}
+		_, _, _ = unix.Syscall6(
+			unix.SYS_RT_SIGACTION,
+			uintptr(n),
+			uintptr(unsafe.Pointer(&sa)),
+			0,
+			unsafe.Sizeof(sa.mask),
+			0,
+			0,
+		)
+		runtime.KeepAlive(&sa)
+	}
+}
+
+func dupFDHigh(fd int) (int, error) {
+	if nfd, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 64); err == nil {
+		return nfd, nil
+	}
+	return unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, minRelocatedFD)
+}
+
+func moveRawFDHigh(fd int) (int, error) {
+	if fd <= 0 {
+		return -1, nil
+	}
+	nfd, err := dupFDHigh(fd)
+	if err != nil {
+		return -1, err
+	}
+	_ = syscall.Close(fd)
+	return nfd, nil
+}
+
+// markCloexecFrom sets FD_CLOEXEC on every open descriptor >= minFD so
+// stray non-CLOEXEC descriptors inherited from the host caller never
+// leak across execve into the supervisor or into the sandboxed payload.
+func markCloexecFrom(minFD int) {
+	if minFD < 3 {
+		minFD = 3
+	}
+	if err := unix.CloseRange(uint(minFD), ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err == nil {
+		return
+	}
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return
+	}
+	for _, ent := range ents {
+		fd, cerr := strconv.Atoi(ent.Name())
+		if cerr != nil || fd < minFD {
+			continue
+		}
+		_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC)
+	}
+}
+
+func moveFileHigh(f *os.File) (int, error) {
+	if f == nil {
+		return -1, nil
+	}
+	nfd, err := dupFDHigh(int(f.Fd()))
+	_ = f.Close()
+	if err != nil {
+		return -1, err
+	}
+	return nfd, nil
+}
+
+func countTasksAt(dir string) (uint64, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	if len(ents) == 0 {
+		return 0, errors.New("empty task directory")
+	}
+	return uint64(len(ents)), nil
+}
+
+func adjustSupervisedLateRlimits(lims []rlimit.Limit, initTasks uint64) []rlimit.Limit {
+	if len(lims) == 0 || initTasks == 0 {
+		return lims
+	}
+	out := make([]rlimit.Limit, len(lims))
+	copy(out, lims)
+	for i := range out {
+		if out[i].Resource == unix.RLIMIT_NPROC {
+			if out[i].Cur <= ^uint64(0)-initTasks {
+				out[i].Cur += initTasks
+			} else {
+				out[i].Cur = ^uint64(0)
+			}
+			if out[i].Max <= ^uint64(0)-initTasks {
+				out[i].Max += initTasks
+			} else {
+				out[i].Max = ^uint64(0)
+			}
+		}
+	}
+	return out
+}
+
+func writeStatusFD(fd int, msg string) error {
+	if fd < 0 {
+		return nil
+	}
+	data := []byte(msg)
+	for len(data) > 0 {
+		n, err := syscall.Write(fd, data)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func rebindStdioToNull(nullFD int) error {
+	if nullFD < 0 {
+		return errors.New("invalid /dev/null descriptor")
+	}
+	defer syscall.Close(nullFD)
+	for fd := 0; fd <= 2; fd++ {
+		if err := unix.Dup2(nullFD, fd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func warmSupervisorWorkerPool() {
+	const workers = 3
+	prev := runtime.GOMAXPROCS(workers + 1)
+	var locked, done sync.WaitGroup
+	release := make(chan struct{})
+	locked.Add(workers)
+	done.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer done.Done()
+			runtime.LockOSThread()
+			locked.Done()
+			<-release
+			runtime.UnlockOSThread()
+		}()
+	}
+	locked.Wait()
+	close(release)
+	done.Wait()
+	if prev > 2 {
+		runtime.GOMAXPROCS(prev)
+	} else {
+		runtime.GOMAXPROCS(2)
+	}
+}
+
+func serveSupervisedSignals(sigFD, childPid int, childMu *sync.Mutex, childReaped *bool, ready chan<- struct{}) {
+	if ready != nil {
+		close(ready)
+	}
+	if sigFD < 0 {
+		return
+	}
+	var req [4]byte
+	var resp [4]byte
+	for {
+		n, err := syscall.Read(sigFD, req[:])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil || n != len(req) {
+			return
+		}
+		sig := syscall.Signal(int32(binary.LittleEndian.Uint32(req[:])))
+		var resErrno syscall.Errno
+		childMu.Lock()
+		if *childReaped {
+			resErrno = syscall.ESRCH
+		} else if kerr := syscall.Kill(childPid, sig); kerr != nil {
+			if e, ok := kerr.(syscall.Errno); ok {
+				resErrno = e
+			} else {
+				resErrno = syscall.EINVAL
+			}
+		}
+		childMu.Unlock()
+		binary.LittleEndian.PutUint32(resp[:], uint32(int32(resErrno)))
+		for {
+			_, werr := syscall.Write(sigFD, resp[:])
+			if errors.Is(werr, syscall.EINTR) {
+				continue
+			}
+			if werr != nil {
+				return
+			}
+			break
+		}
+	}
+}
+
+func exitCodeFromChildWait(ws syscall.WaitStatus) int {
+	if ws.Exited() && ws.ExitStatus() != 0 {
+		return ws.ExitStatus()
+	}
+	if ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return 127
+}
+
+func reapSpecificChild(childPid int) (syscall.WaitStatus, bool) {
+	if childPid <= 0 {
+		return 0, false
+	}
+	var ws syscall.WaitStatus
+	for {
+		wpid, werr := syscall.Wait4(childPid, &ws, syscall.WALL, nil)
+		if errors.Is(werr, syscall.EINTR) {
+			continue
+		}
+		return ws, werr == nil && wpid == childPid
+	}
+}
+
+type rawFDWriter int
+
+func (w rawFDWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		n, err := syscall.Write(int(w), p)
+		if n > 0 {
+			written += n
+			p = p[n:]
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
+}
+
+func rawCloexecPipe() (int, int, error) {
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+		return -1, -1, err
+	}
+	return p[0], p[1], nil
+}
+
+// runSupervisedInit runs in PID 1 (_SANDBOX_INIT=1) on supervised Strong:
+// it spawns stage-2 PID 2 into its own session and into the payload's
+// cgroup while PID 2 still holds namespace capabilities to compose and
+// pivot the world, streams cfg to PID 2, detaches PID 1's stdio to
+// /dev/null, drops all capabilities and installs strongSeccompPolicy on
+// PID 1, and execs /proc/self/exe into runSupervisorLoop (passing its
+// existing relocated pipe descriptors in envSupervisorFDs without
+// Dup2ing over any Go runtime descriptor) so kernel de_thread replaces
+// every pre-hardening runtime/cgo thread with a zero-capability
+// supervisor process before PID 2 pivots root.
+func runSupervisedInit(status *os.File, cfg initConfig) {
+	statusFD, statusMoveErr := moveFileHigh(status)
+	if statusMoveErr != nil {
+		fmt.Fprintln(os.Stderr, "sandbox-init: relocate status fd:", statusMoveErr)
+		os.Exit(127)
+	}
+	sigFD, sigMoveErr := moveRawFDHigh(cfg.SigFD)
+	exitFD, exitMoveErr := moveRawFDHigh(cfg.ExitFD)
+	cgroupFD, cgMoveErr := moveRawFDHigh(cfg.PayloadCgroupFD)
+	nullFD := -1
+
+	abortInit := func(prefix, msg string, cause error, childPid int, killChild bool) {
+		code := 127
+		if childPid > 0 {
+			if killChild {
+				_ = syscall.Kill(childPid, syscall.SIGKILL)
+			}
+			if ws, ok := reapSpecificChild(childPid); ok && !killChild {
+				code = exitCodeFromChildWait(ws)
+			}
+		}
+		if prefix != "" && statusFD >= 0 {
+			_ = writeStatusFD(statusFD, formatStatusFailure(prefix, msg, cause))
+		}
+		for _, fd := range []int{statusFD, sigFD, exitFD, cgroupFD, nullFD} {
+			if fd > 0 {
+				_ = syscall.Close(fd)
+			}
+		}
+		os.Exit(code)
+	}
+	for _, merr := range []error{sigMoveErr, exitMoveErr, cgMoveErr} {
+		if merr != nil {
+			abortInit(statusApplyFailed, fmt.Sprintf("relocate init fd: %v", merr), merr, 0, false)
+		}
+	}
+
+	nullRaw, err := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		abortInit(statusApplyFailed, fmt.Sprintf("open /dev/null: %v", err), err, 0, false)
+	}
+	nullFD, err = moveRawFDHigh(nullRaw)
+	if err != nil {
+		_ = syscall.Close(nullRaw)
+		abortInit(statusApplyFailed, fmt.Sprintf("relocate /dev/null fd: %v", err), err, 0, false)
+	}
+
+	stageCfgR, stageCfgW, err := rawCloexecPipe()
+	if err != nil {
+		abortInit(statusApplyFailed, fmt.Sprintf("stage config pipe: %v", err), err, 0, false)
+	}
+	supReadyR, supReadyW, err := rawCloexecPipe()
+	if err != nil {
+		_ = syscall.Close(stageCfgR)
+		_ = syscall.Close(stageCfgW)
+		abortInit(statusApplyFailed, fmt.Sprintf("stage ready pipe: %v", err), err, 0, false)
+	}
+	worldDoneR, worldDoneW, err := rawCloexecPipe()
+	if err != nil {
+		_ = syscall.Close(stageCfgR)
+		_ = syscall.Close(stageCfgW)
+		_ = syscall.Close(supReadyR)
+		_ = syscall.Close(supReadyW)
+		abortInit(statusApplyFailed, fmt.Sprintf("stage world pipe: %v", err), err, 0, false)
+	}
+	barrierR, barrierW, err := rawCloexecPipe()
+	if err != nil {
+		_ = syscall.Close(stageCfgR)
+		_ = syscall.Close(stageCfgW)
+		_ = syscall.Close(supReadyR)
+		_ = syscall.Close(supReadyW)
+		_ = syscall.Close(worldDoneR)
+		_ = syscall.Close(worldDoneW)
+		abortInit(statusApplyFailed, fmt.Sprintf("stage barrier pipe: %v", err), err, 0, false)
+	}
+	execAckR, execAckW, err := rawCloexecPipe()
+	if err != nil {
+		_ = syscall.Close(stageCfgR)
+		_ = syscall.Close(stageCfgW)
+		_ = syscall.Close(supReadyR)
+		_ = syscall.Close(supReadyW)
+		_ = syscall.Close(worldDoneR)
+		_ = syscall.Close(worldDoneW)
+		_ = syscall.Close(barrierR)
+		_ = syscall.Close(barrierW)
+		abortInit(statusApplyFailed, fmt.Sprintf("stage exec-ack pipe: %v", err), err, 0, false)
+	}
+
+	hasStatus := statusFD >= 0
+	slot4 := uintptr(nullFD)
+	if hasStatus {
+		slot4 = uintptr(statusFD)
+	}
+	files := []uintptr{
+		0, 1, 2,
+		uintptr(stageCfgR),
+		slot4,
+		uintptr(supReadyR),
+		uintptr(worldDoneW),
+		uintptr(barrierR),
+		uintptr(execAckW),
+	}
+	sysAttr := &syscall.SysProcAttr{Setsid: true}
+	if cgroupFD > 0 {
+		sysAttr.UseCgroupFD = true
+		sysAttr.CgroupFD = cgroupFD
+	}
+	childPid, err := syscall.ForkExec("/proc/self/exe", []string{os.Args[0]}, &syscall.ProcAttr{
+		Env:   initStageEnv(hasStatus),
+		Files: files,
+		Sys:   sysAttr,
+	})
+	_ = syscall.Close(stageCfgR)
+	_ = syscall.Close(supReadyR)
+	_ = syscall.Close(worldDoneW)
+	_ = syscall.Close(barrierR)
+	_ = syscall.Close(execAckW)
+	if cgroupFD > 0 {
+		_ = syscall.Close(cgroupFD)
+		cgroupFD = -1
+	}
+	if err != nil {
+		_ = syscall.Close(stageCfgW)
+		_ = syscall.Close(supReadyW)
+		_ = syscall.Close(worldDoneR)
+		_ = syscall.Close(barrierW)
+		_ = syscall.Close(execAckR)
+		abortInit(statusApplyFailed, fmt.Sprintf("stage init: %v", err), err, 0, false)
+	}
+
+	supReadyWFD, err1 := moveRawFDHigh(supReadyW)
+	if err1 != nil {
+		_ = syscall.Close(supReadyW)
+	}
+	worldDoneRFD, err2 := moveRawFDHigh(worldDoneR)
+	if err2 != nil {
+		_ = syscall.Close(worldDoneR)
+	}
+	barrierWFD, err3 := moveRawFDHigh(barrierW)
+	if err3 != nil {
+		_ = syscall.Close(barrierW)
+	}
+	execAckRFD, err4 := moveRawFDHigh(execAckR)
+	if err4 != nil {
+		_ = syscall.Close(execAckR)
+	}
+	closeSupPipes := func() {
+		for _, fd := range []int{supReadyWFD, worldDoneRFD, barrierWFD, execAckRFD} {
+			if fd > 0 {
+				_ = syscall.Close(fd)
+			}
+		}
+	}
+	for _, merr := range []error{err1, err2, err3, err4} {
+		if merr != nil {
+			_ = syscall.Close(stageCfgW)
+			closeSupPipes()
+			abortInit(statusApplyFailed, fmt.Sprintf("relocate stage pipe: %v", merr), merr, childPid, true)
+		}
+	}
+
+	encErr := json.NewEncoder(rawFDWriter(stageCfgW)).Encode(&cfg)
+	_ = syscall.Close(stageCfgW)
+	if encErr != nil {
+		closeSupPipes()
+		if errors.Is(encErr, syscall.EPIPE) {
+			abortInit("", "", nil, childPid, false)
+		}
+		abortInit(statusApplyFailed, fmt.Sprintf("write stage config: %v", encErr), encErr, childPid, true)
+	}
+
+	rebindFD := nullFD
+	nullFD = -1
+	if err := rebindStdioToNull(rebindFD); err != nil {
+		closeSupPipes()
+		abortInit(statusApplyFailed, fmt.Sprintf("rebind stdio: %v", err), err, childPid, true)
+	}
+	if err := unix.Chdir("/"); err != nil {
+		closeSupPipes()
+		abortInit(statusApplyFailed, fmt.Sprintf("chdir /: %v", err), err, childPid, true)
+	}
+	markCloexecFrom(3)
+	if err := nslinux.DropAllCapabilities(); err != nil {
+		closeSupPipes()
+		abortInit(statusApplyFailed, err.Error(), err, childPid, true)
+	}
+	if err := harden(strongSeccompPolicy); err != nil {
+		closeSupPipes()
+		abortInit(statusApplyFailed, err.Error(), err, childPid, true)
+	}
+
+	// Clear FD_CLOEXEC strictly on the supervisor's own descriptors at
+	// their existing numbers so zero Go runtime descriptors (such as
+	// epoll or netpoll eventfd) are ever touched or overwritten before
+	// kernel execve tears down sibling runtime threads.
+	for _, fd := range []int{sigFD, exitFD, supReadyWFD, worldDoneRFD, barrierWFD, execAckRFD} {
+		if fd <= 0 {
+			continue
+		}
+		if _, ferr := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); ferr != nil {
+			closeSupPipes()
+			abortInit(statusApplyFailed, fmt.Sprintf("keep supervisor fd: %v", ferr), ferr, childPid, true)
+		}
+	}
+	supEnv := supervisorExecEnv(childPid, sigFD, exitFD, supReadyWFD, worldDoneRFD, barrierWFD, execAckRFD)
+	supArgv := []string{os.Args[0]}
+	// statusFD remains FD_CLOEXEC, closing automatically on exec so
+	// stage-2 PID 2 becomes the sole holder of statusW.
+	execErr := syscall.Exec("/proc/self/exe", supArgv, supEnv)
+	closeSupPipes()
+	_ = syscall.Kill(childPid, syscall.SIGKILL)
+	_, _ = reapSpecificChild(childPid)
+	_ = writeStatusFD(statusFD, formatStatusFailure(statusApplyFailed, fmt.Sprintf("exec supervisor: %v", execErr), execErr))
+	_ = syscall.Close(statusFD)
 	os.Exit(127)
+}
+
+func runSupervisorLoop(childPid int) {
+	sigFD, exitFD, supReadyW, worldDoneR, barrierW, execAckR, ok := parseSupervisorFDs(os.Getenv(envSupervisorFDs))
+	if !ok {
+		os.Exit(127)
+	}
+	for _, fd := range []int{sigFD, exitFD, supReadyW, worldDoneR, barrierW, execAckR} {
+		if fd > 0 {
+			_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC)
+		}
+	}
+
+	abortSupervisor := func(sendAbort bool) {
+		if sendAbort && barrierW > 0 {
+			_ = writeStatusFD(barrierW, "X")
+		}
+		for _, fd := range []int{supReadyW, worldDoneR, barrierW, execAckR, sigFD, exitFD} {
+			if fd > 0 {
+				_ = syscall.Close(fd)
+			}
+		}
+		ws, ok := reapSpecificChild(childPid)
+		if ok {
+			os.Exit(exitCodeFromChildWait(ws))
+		}
+		os.Exit(127)
+	}
+
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		abortSupervisor(false)
+	}
+	resetSupervisorSignals()
+	if err := unix.Chdir("/"); err != nil {
+		abortSupervisor(false)
+	}
+
+	if err := writeStatusFD(supReadyW, "S"); err != nil {
+		abortSupervisor(false)
+	}
+	_ = syscall.Close(supReadyW)
+	supReadyW = -1
+
+	var worldBuf [1]byte
+	var wn int
+	for {
+		var rerr error
+		wn, rerr = syscall.Read(worldDoneR, worldBuf[:])
+		if !errors.Is(rerr, syscall.EINTR) {
+			break
+		}
+	}
+	_ = syscall.Close(worldDoneR)
+	worldDoneR = -1
+	if wn != 1 || (worldBuf[0] != 'N' && worldBuf[0] != 'C') {
+		abortSupervisor(false)
+	}
+
+	measureCPU := worldBuf[0] == 'C'
+	procFD := -1
+	if measureCPU {
+		pfd, err := unix.Open("/proc", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			abortSupervisor(true)
+		}
+		procFD, err = moveRawFDHigh(pfd)
+		if err != nil {
+			_ = syscall.Close(pfd)
+			abortSupervisor(true)
+		}
+	}
+
+	warmSupervisorWorkerPool()
+	var childMu sync.Mutex
+	childReaped := false
+	sigReady := make(chan struct{})
+	go serveSupervisedSignals(sigFD, childPid, &childMu, &childReaped, sigReady)
+	<-sigReady
+
+	debug.SetGCPercent(-1)
+	runtime.GOMAXPROCS(1)
+
+	initTasks, err := countTasksAt("/proc/self/task")
+	if err != nil {
+		if procFD >= 0 {
+			_ = syscall.Close(procFD)
+		}
+		abortSupervisor(true)
+	}
+
+	var releaseFrame [9]byte
+	releaseFrame[0] = 'G'
+	binary.LittleEndian.PutUint64(releaseFrame[1:9], initTasks)
+	if err := writeStatusFD(barrierW, string(releaseFrame[:])); err != nil {
+		if procFD >= 0 {
+			_ = syscall.Close(procFD)
+		}
+		abortSupervisor(false)
+	}
+	_ = syscall.Close(barrierW)
+	barrierW = -1
+
+	var ackBuf [1]byte
+	var an int
+	for {
+		var rerr error
+		an, rerr = syscall.Read(execAckR, ackBuf[:])
+		if !errors.Is(rerr, syscall.EINTR) {
+			break
+		}
+	}
+	_ = syscall.Close(execAckR)
+	execAckR = -1
+	if an != 1 || ackBuf[0] != 'E' {
+		if procFD >= 0 {
+			_ = syscall.Close(procFD)
+		}
+		abortSupervisor(false)
+	}
+
+	ws, ownCPU, hasCPU, waitErr := reapSupervisedTree(childPid, measureCPU, procFD, &childMu, &childReaped)
+	if procFD >= 0 {
+		_ = syscall.Close(procFD)
+	}
+	if sigFD >= 0 {
+		_ = syscall.Close(sigFD)
+	}
+
+	if exitFD > 0 {
+		var frame [16]byte
+		if waitErr != nil {
+			frame[0] = 2
+			var errno syscall.Errno
+			if errors.As(waitErr, &errno) {
+				binary.LittleEndian.PutUint32(frame[4:8], uint32(errno))
+			} else {
+				binary.LittleEndian.PutUint32(frame[4:8], uint32(syscall.ECHILD))
+			}
+		} else {
+			frame[0] = 1
+			if hasCPU {
+				frame[1] = 1
+				binary.LittleEndian.PutUint64(frame[8:16], uint64(ownCPU.Nanoseconds()))
+			}
+			binary.LittleEndian.PutUint32(frame[4:8], uint32(ws))
+		}
+		for rem := frame[:]; len(rem) > 0; {
+			n, werr := syscall.Write(exitFD, rem)
+			if errors.Is(werr, syscall.EINTR) {
+				continue
+			}
+			if werr != nil {
+				break
+			}
+			rem = rem[n:]
+		}
+		_ = syscall.Close(exitFD)
+	}
+	if waitErr != nil {
+		os.Exit(127)
+	}
+	if ws.Exited() && ws.ExitStatus() == 0 {
+		os.Exit(0)
+	}
+	os.Exit(exitCodeFromChildWait(ws))
+}
+
+func reapSupervisedTree(childPid int, measureCPU bool, procFD int, childMu *sync.Mutex, childReaped *bool) (syscall.WaitStatus, time.Duration, bool, error) {
+	if !measureCPU {
+		for {
+			var ws syscall.WaitStatus
+			wpid, werr := syscall.Wait4(-1, &ws, syscall.WALL, nil)
+			if errors.Is(werr, syscall.EINTR) {
+				continue
+			}
+			if werr != nil {
+				return 0, 0, false, werr
+			}
+			if wpid == childPid && (ws.Exited() || ws.Signaled()) {
+				childMu.Lock()
+				*childReaped = true
+				childMu.Unlock()
+				return ws, 0, false, nil
+			}
+		}
+	}
+
+	for {
+		var allInfo unix.Siginfo
+		if err := unix.Waitid(unix.P_ALL, 0, &allInfo, unix.WEXITED|unix.WNOWAIT|unix.WALL, nil); err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return 0, 0, false, err
+		}
+		var childInfo unix.Siginfo
+		if err := unix.Waitid(unix.P_PID, childPid, &childInfo, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG|unix.WALL, nil); err == nil && childInfo.Signo != 0 {
+			var ownCPU time.Duration
+			hasCPU := false
+			var ts unix.Timespec
+			if err := unix.ClockGettime(processCPUClock(childPid), &ts); err == nil {
+				ownCPU = time.Duration(ts.Nano())
+				hasCPU = true
+			}
+			for {
+				var ws syscall.WaitStatus
+				_, werr := syscall.Wait4(childPid, &ws, syscall.WALL, nil)
+				if errors.Is(werr, syscall.EINTR) {
+					continue
+				}
+				childMu.Lock()
+				*childReaped = true
+				childMu.Unlock()
+				return ws, ownCPU, hasCPU, werr
+			}
+		}
+		reapNonTargetZombies(childPid, procFD)
+	}
+}
+
+func parsePositiveDecimalBytes(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	n := 0
+	const maxInt = int(^uint(0) >> 1)
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := int(c - '0')
+		if n > (maxInt-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, n > 0
+}
+
+func reapNonTargetZombies(childPid, procFD int) {
+	if procFD < 0 {
+		return
+	}
+	if _, err := unix.Seek(procFD, 0, io.SeekStart); err != nil {
+		return
+	}
+	var buf [4096]byte
+	for {
+		n, err := unix.ReadDirent(procFD, buf[:])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil || n <= 0 {
+			return
+		}
+		rem := buf[:n]
+		for len(rem) >= direntNameStart {
+			reclen := int(binary.NativeEndian.Uint16(rem[16:18]))
+			if reclen < direntNameStart || reclen > len(rem) {
+				break
+			}
+			if binary.NativeEndian.Uint64(rem[0:8]) != 0 {
+				nameField := rem[direntNameStart:reclen]
+				if nul := bytes.IndexByte(nameField, 0); nul > 0 {
+					if pid, ok := parsePositiveDecimalBytes(nameField[:nul]); ok && pid > 1 && pid != childPid {
+						var ws syscall.WaitStatus
+						for {
+							_, werr := syscall.Wait4(pid, &ws, syscall.WNOHANG|syscall.WALL, nil)
+							if !errors.Is(werr, syscall.EINTR) {
+								break
+							}
+						}
+					}
+				}
+			}
+			rem = rem[reclen:]
+		}
+	}
 }

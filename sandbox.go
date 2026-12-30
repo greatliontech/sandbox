@@ -23,7 +23,7 @@ const (
 	// accounting the platform affords (cgroups or rlimits on Linux,
 	// Job Objects on Windows, rlimits plus watchdog on macOS) with
 	// accounting reported, and no security boundary. Because the world
-	// remains the caller's own, any stated Root, Hostname, read-only
+	// remains the caller's own, any stated Root, Hostname, AsInit, read-only
 	// grant, or denied network is refused with ErrUndeliverable.
 	// Lifetime ties are the weakest: on Linux cancellation kills the
 	// delegated cgroup when placed in one and otherwise the process
@@ -36,8 +36,8 @@ const (
 	Minimal
 	// OS enforces an OS-policy security boundary (Landlock + seccomp on
 	// Linux, Seatbelt on macOS, AppContainer on Windows). None of these
-	// rows provide a UTS namespace, so a stated Hostname is refused
-	// with ErrUndeliverable. Filesystem writes outside explicit
+	// rows provide a UTS or PID namespace, so a stated Hostname or AsInit
+	// is refused with ErrUndeliverable. Filesystem writes outside explicit
 	// ReadWrite PathGrants, RuntimeDir, and standard pseudo-device I/O
 	// (plus the AppContainer's ephemeral per-run package directory on
 	// Windows) are always denied, whether Root is set or empty, and
@@ -270,6 +270,17 @@ type Spec struct {
 	// rather than silently omitting it. Callers can inspect Reach first
 	// and state a hostname only when the selected row supports one.
 	Hostname string
+
+	// AsInit runs Exec directly as PID 1 (the init process) of an
+	// isolated PID namespace: orphaned descendants reparent to it,
+	// uncaught signals with default disposition are ignored by the
+	// kernel, and its exit tears down every descendant in the sandbox.
+	// When false (the default), the payload runs as an ordinary non-init
+	// process whose orphaned descendants are reaped for it and whose
+	// default signal dispositions hold. Any row without an isolated PID
+	// namespace (Linux OS, macOS OS, Windows OS, and all Minimal rows)
+	// refuses AsInit with ErrUndeliverable rather than approximating it.
+	AsInit bool
 
 	// MinTier is the weakest isolation the caller will accept, None
 	// through Strong. New refuses any other value. Start fails with

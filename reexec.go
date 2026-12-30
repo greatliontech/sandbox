@@ -88,18 +88,20 @@ type initCommon struct {
 // own death reads as the row failing to apply, never as the
 // payload's exit (docs/specs/sandbox.md, Re-exec).
 type execPlan struct {
-	Cmd     string         `json:"cmd"`
-	Args    []string       `json:"args,omitempty"`
-	Env     []string       `json:"env"`
-	Rlimits []rlimit.Limit `json:"rlimits,omitempty"`
-	Staged  bool           `json:"staged,omitempty"`
+	Cmd     string              `json:"cmd"`
+	Args    []string            `json:"args,omitempty"`
+	Env     []string            `json:"env"`
+	Rlimits []rlimit.Limit      `json:"rlimits,omitempty"`
+	Staged  bool                `json:"staged,omitempty"`
+	Run     func(stat *os.File) `json:"-"`
 
-	// pidsMaxFile and pidsMax (unserialized, Linux non-staged only) apply
-	// cgroup pids.max inside execPayload after LockOSThread and prepareExec
-	// allocations complete so no runtime thread spawn occurs after pids.max
-	// drops below the Go init's thread count.
+	// pidsMaxFile, pidsMax, and execAckFD (unserialized, Linux non-staged
+	// only) apply cgroup pids.max and acknowledge supervised stage-2
+	// readiness inside execPayload after LockOSThread, prepareExec
+	// allocations, GC freeze, and late rlimits complete.
 	pidsMaxFile *os.File
 	pidsMax     uint64
+	execAckFD   int
 }
 
 // runInit is the re-exec'd init: under the probe marker it exits at
@@ -156,6 +158,10 @@ func runInit() {
 		}
 		os.Exit(127)
 	}
+	if plan.Run != nil {
+		plan.Run(status)
+		os.Exit(127)
+	}
 	execPayload(status, plan)
 }
 
@@ -170,6 +176,9 @@ func execPayload(status *os.File, plan execPlan) {
 	reportPreExec := func(reason string, cause error) {
 		if plan.pidsMaxFile != nil {
 			_ = plan.pidsMaxFile.Close()
+		}
+		if plan.execAckFD > 0 {
+			_ = syscall.Close(plan.execAckFD)
 		}
 		if status != nil {
 			status.WriteString(formatStatusFailure(statusFailed, reason, cause))
@@ -191,6 +200,9 @@ func execPayload(status *os.File, plan execPlan) {
 			if plan.pidsMaxFile != nil {
 				_ = plan.pidsMaxFile.Close()
 			}
+			if plan.execAckFD > 0 {
+				_ = syscall.Close(plan.execAckFD)
+			}
 			fmt.Fprintln(os.Stderr, "sandbox-init: status pipe:", err)
 			os.Exit(127)
 		}
@@ -200,9 +212,13 @@ func execPayload(status *os.File, plan execPlan) {
 		pidsFD = int(plan.pidsMaxFile.Fd())
 		_, _ = unix.FcntlInt(uintptr(pidsFD), unix.F_SETFD, unix.FD_CLOEXEC)
 	}
+	if plan.execAckFD > 0 {
+		_, _ = unix.FcntlInt(uintptr(plan.execAckFD), unix.F_SETFD, unix.FD_CLOEXEC)
+	}
 	errBuf := make([]byte, 0, 256+len(plan.Cmd))
 	var pidsBuf [24]byte
 	execMarker := [1]byte{statusExecing[0]}
+	ackMarker := [1]byte{'E'}
 	// Drain any concurrent GC mark phase started during package init or
 	// prepareExec and disable further GC triggers before lowering pids.max
 	// or RLIMIT_AS, so background mark workers cannot enlist or spawn OS
@@ -269,6 +285,11 @@ func execPayload(status *os.File, plan execPlan) {
 				errBuf = append(errBuf, '\n')
 				_ = rawWrite(2, errBuf)
 			}
+			finishExit()
+		}
+	}
+	if plan.execAckFD > 0 {
+		if wErr := rawWrite(plan.execAckFD, ackMarker[:]); wErr != 0 {
 			finishExit()
 		}
 	}
@@ -538,7 +559,7 @@ func launchInit(cmd *exec.Cmd, cfg any, started func() error, kill func()) (init
 		return initDied, "", 0, nil, fmt.Errorf("sandbox: status pipe: %w", err)
 	}
 	cmd.Env = initEnv()
-	cmd.ExtraFiles = []*os.File{cfgR, statusW}
+	cmd.ExtraFiles = append([]*os.File{cfgR, statusW}, cmd.ExtraFiles...)
 	if err := cmd.Start(); err != nil {
 		cfgR.Close()
 		cfgW.Close()
@@ -621,14 +642,23 @@ func startInit(ctx context.Context, tier Isolation, cmd *exec.Cmd, cfg any, star
 
 // exitStatusOf reads how a reaped process ended: a signal death with
 // the code 128 plus the signal, as a shell reports it.
-func exitStatusOf(ps *os.ProcessState) ExitStatus {
-	st := ExitStatus{Code: ps.ExitCode()}
-	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		st.Signaled = true
-		st.Signal = ws.Signal()
-		st.Code = 128 + int(ws.Signal())
+func exitStatusFromWaitStatus(ws syscall.WaitStatus) ExitStatus {
+	if ws.Signaled() {
+		sig := ws.Signal()
+		return ExitStatus{
+			Code:     128 + int(sig),
+			Signaled: true,
+			Signal:   sig,
+		}
 	}
-	return st
+	return ExitStatus{Code: ws.ExitStatus()}
+}
+
+func exitStatusOf(ps *os.ProcessState) ExitStatus {
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok {
+		return exitStatusFromWaitStatus(ws)
+	}
+	return ExitStatus{Code: ps.ExitCode()}
 }
 
 // reaped reads a reaped payload's end from Wait's error: its exit

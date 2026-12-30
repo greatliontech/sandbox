@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -148,55 +149,110 @@ func requireTree(t *testing.T) {
 	}
 }
 
+// wantSupervisedProcPids verifies that pidFact names a non-init PID (> 1)
+// and returns the sorted /proc numeric directory listing ("1" and pidFact)
+// expected inside a supervised Strong PID namespace.
+func wantSupervisedProcPids(t *testing.T, pidFact string) string {
+	t.Helper()
+	pid, err := strconv.Atoi(pidFact)
+	if err != nil || pid <= 1 {
+		t.Fatalf("supervised Strong payload pid = %q, want integer > 1", pidFact)
+	}
+	pids := []string{"1", pidFact}
+	sort.Strings(pids)
+	return strings.Join(pids, ",")
+}
+
 // TestNamespaceIsolation is the core spike: a pure-Go, create-only sandbox must
 // run a process in fresh PID and UTS namespaces with no cgo.
 //
-//   - pid=1 proves the new PID namespace (the process is its own init).
+//   - By default (AsInit false), PID 1 supervises the non-init payload (pid > 1,
+//     /proc showing only PID 1 and the payload); under AsInit true, the payload
+//     itself runs as pid=1.
 //   - the hostname proves the new UTS namespace + Sethostname.
 //   - uid=0 proves the user namespace mapping (mapped root inside, real uid out).
 //
-// Each assertion is load-bearing: drop CLONE_NEWPID and pid!=1; drop the
-// Sethostname and the hostname won't match; drop CLONE_NEWUSER + mappings and
-// uid!=0.
+// Each assertion is load-bearing: drop CLONE_NEWPID and /proc exposes the host;
+// drop Sethostname and the hostname won't match; drop CLONE_NEWUSER + mappings
+// and uid!=0.
 func TestNamespaceIsolation(t *testing.T) {
 	if _, err := os.Stat("/bin/sh"); err != nil {
 		t.Skip("no /bin/sh available")
 	}
 
-	var out bytes.Buffer
-	sb, err := New(Spec{
-		Exec:     "/bin/sh",
-		Args:     []string{"-c", "echo pid=$$ uid=$(id -u) host=$(cat /proc/sys/kernel/hostname)"},
-		Hostname: "spikebox",
-		Stdout:   &out,
-		Stderr:   &out,
+	t.Run("default_supervised", func(t *testing.T) {
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:     "/bin/sh",
+			Args:     []string{"-c", "printf 'pid=%s\nuid=%s\nhost=%s\n' \"$$\" \"$(id -u)\" \"$(cat /proc/sys/kernel/hostname)\""},
+			Hostname: "spikebox",
+			Stdout:   &out,
+			Stderr:   &out,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		startOrSkip(t, sb)
+
+		es, err := sb.Wait()
+		if err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		got := out.String()
+		if es.Code != 0 {
+			t.Fatalf("exit code = %d, output: %q", es.Code, got)
+		}
+		f := facts(got)
+		if pid, err := strconv.Atoi(f["pid"]); err != nil || pid <= 1 || pid >= 128 {
+			t.Errorf("supervised PID namespace pid = %q, want 1 < pid < 128 (output: %q)", f["pid"], got)
+		}
+		if f["uid"] != "0" {
+			t.Errorf("user namespace not mapped: want uid=0, output: %q", got)
+		}
+		if f["host"] != "spikebox" {
+			t.Errorf("UTS namespace not isolated: want host=spikebox, output: %q", got)
+		}
+		if sb.Tier() != Strong {
+			t.Errorf("Tier() = %v, want strong", sb.Tier())
+		}
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	startOrSkip(t, sb)
 
-	es, err := sb.Wait()
-	if err != nil {
-		t.Fatalf("Wait: %v", err)
-	}
+	t.Run("as_init", func(t *testing.T) {
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:     "/bin/sh",
+			Args:     []string{"-c", "echo pid=$$ uid=$(id -u) host=$(cat /proc/sys/kernel/hostname)"},
+			Hostname: "spikebox",
+			AsInit:   true,
+			Stdout:   &out,
+			Stderr:   &out,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		startOrSkip(t, sb)
 
-	got := out.String()
-	if es.Code != 0 {
-		t.Fatalf("exit code = %d, output: %q", es.Code, got)
-	}
-	if !strings.Contains(got, "pid=1") {
-		t.Errorf("PID namespace not isolated: want pid=1, output: %q", got)
-	}
-	if !strings.Contains(got, "uid=0") {
-		t.Errorf("user namespace not mapped: want uid=0, output: %q", got)
-	}
-	if !strings.Contains(got, "host=spikebox") {
-		t.Errorf("UTS namespace not isolated: want host=spikebox, output: %q", got)
-	}
-	if sb.Tier() != Strong {
-		t.Errorf("Tier() = %v, want strong", sb.Tier())
-	}
+		es, err := sb.Wait()
+		if err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		got := out.String()
+		if es.Code != 0 {
+			t.Fatalf("exit code = %d, output: %q", es.Code, got)
+		}
+		if !strings.Contains(got, "pid=1") {
+			t.Errorf("AsInit PID namespace: want pid=1, output: %q", got)
+		}
+		if !strings.Contains(got, "uid=0") {
+			t.Errorf("user namespace not mapped: want uid=0, output: %q", got)
+		}
+		if !strings.Contains(got, "host=spikebox") {
+			t.Errorf("UTS namespace not isolated: want host=spikebox, output: %q", got)
+		}
+		if sb.Tier() != Strong {
+			t.Errorf("Tier() = %v, want strong", sb.Tier())
+		}
+	})
 }
 
 // TestExitCodePropagation checks a non-zero exit is reported, not swallowed.
@@ -297,8 +353,8 @@ func TestRootWorld(t *testing.T) {
 	if f["proc-write"] != syscall.EROFS.Error() {
 		t.Errorf("proc-write = %q, want %q", f["proc-write"], syscall.EROFS)
 	}
-	if f["proc-pids"] != "1" {
-		t.Errorf("proc-pids = %q, want only PID 1 (isolated PID namespace)", f["proc-pids"])
+	if wantPids := wantSupervisedProcPids(t, f["pid"]); f["proc-pids"] != wantPids {
+		t.Errorf("proc-pids = %q, want %q (isolated supervised PID namespace)", f["proc-pids"], wantPids)
 	}
 	if f["proc-exe"] != "/world" {
 		t.Errorf("proc-exe = %q, want /world", f["proc-exe"])
@@ -349,8 +405,9 @@ func TestRootWorldBare(t *testing.T) {
 	if f["cwd"] != "/" || f["root"] != "dev,etc,grant-ro,grant-rw,proc,run,world" {
 		t.Errorf("bare world: cwd=%q root=%q", f["cwd"], f["root"])
 	}
-	if f["proc-pids"] != "1" || f["proc-exe"] != "/world" || f["dev-entries"] != "full,null,random,urandom,zero" {
-		t.Errorf("bare substrate: pids=%q exe=%q dev=%q", f["proc-pids"], f["proc-exe"], f["dev-entries"])
+	wantBarePids := wantSupervisedProcPids(t, f["pid"])
+	if f["proc-pids"] != wantBarePids || f["proc-exe"] != "/world" || f["dev-entries"] != "full,null,random,urandom,zero" {
+		t.Errorf("bare substrate: pids=%q (want %q) exe=%q dev=%q", f["proc-pids"], wantBarePids, f["proc-exe"], f["dev-entries"])
 	}
 }
 
@@ -412,7 +469,7 @@ func TestRootWorldSubstrateReadOnlyTrees(t *testing.T) {
 			for k, want := range map[string]string{
 				"proc-hostname":     `"sub-test"`,
 				"proc-write":        syscall.EROFS.Error(),
-				"proc-pids":         "1",
+				"proc-pids":         wantSupervisedProcPids(t, f["pid"]),
 				"proc-exe":          "/world",
 				"dev-entries":       "full,null,random,urandom,zero",
 				"dev-urandom":       "ok",
@@ -5384,6 +5441,31 @@ func TestNamespaceRefusal(t *testing.T) {
 	}
 }
 
+// forceRlimitAccounting overrides cgroup placement to false for the duration
+// of t so rlimit fallback bounds (RLIMIT_AS, RLIMIT_NPROC) execute even on
+// cgroup-delegated hosts.
+func forceRlimitAccounting(t *testing.T) {
+	t.Helper()
+	h := nslinux.DefaultHierarchy()
+	key := placementKey(h)
+	placements.mu.Lock()
+	saved, had := placements.results[key]
+	if placements.results == nil {
+		placements.results = map[string]probeResult[bool]{}
+	}
+	placements.results[key] = probeResult[bool]{value: false}
+	placements.mu.Unlock()
+	t.Cleanup(func() {
+		placements.mu.Lock()
+		defer placements.mu.Unlock()
+		if had {
+			placements.results[key] = saved
+		} else {
+			delete(placements.results, key)
+		}
+	})
+}
+
 // overrideMinimal makes every selection reach the Minimal row, the
 // probes' answers set aside: the shared tests' name for it.
 func overrideMinimal(t *testing.T) {
@@ -5391,4 +5473,1086 @@ func overrideMinimal(t *testing.T) {
 	refused := errors.New("set aside for the test")
 	hostOverride = &hostFacts{namespaces: refused, netns: refused, seccompKill: refused, landlock: refused}
 	t.Cleanup(func() { hostOverride = nil })
+}
+
+// TestStrongSupervisedSessionOrphanReapingSignalsStdioAndBounds verifies the
+// default AsInit=false Strong contract:
+//   - the payload runs as a non-init process (pid > 1, ppid == 1) leading its
+//     own session and process group (pgid == pid, sid == pid);
+//   - kill(0, SIGKILL) inside the payload stays confined to the payload's
+//     session without harming the caller;
+//   - orphaned descendants are promptly reaped while the payload continues to
+//     run (both without CPUSeconds and under CPUSeconds + small MaxFiles);
+//   - closing stdout/stderr in the payload immediately delivers EOF on the
+//     caller's pipe without waiting for the payload or PID 1 to exit;
+//   - Signal delivers SIGTERM, SIGABRT, SIGSTOP, and SIGCONT directly to the
+//     non-init payload rather than hitting PID-1 SIGNAL_UNKILLABLE or Go's
+//     init runtime crash handler;
+//   - cgroup MaxProcs=1 and small MaxFiles=8 count only the payload subtree,
+//     and non-executable files fail Start upfront with ErrUndeliverable.
+func TestStrongSupervisedSessionOrphanReapingSignalsStdioAndBounds(t *testing.T) {
+	requireTree(t)
+	requireUserns(t)
+
+	t.Run("session_and_non_init_identity", func(t *testing.T) {
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:   "/world",
+			Args:   []string{"session"},
+			Root:   worldTree,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		es, err := sb.Wait()
+		if err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v (out=%q)", es, err, out.String())
+		}
+		f := facts(out.String())
+		pid, err := strconv.Atoi(f["pid"])
+		if err != nil || pid <= 1 {
+			t.Fatalf("pid = %q, want > 1 (out=%q)", f["pid"], out.String())
+		}
+		if f["ppid"] != "1" || f["pgid"] != f["pid"] || f["sid"] != f["pid"] {
+			t.Fatalf("session facts = %v, want ppid=1 pgid=sid=pid=%d", f, pid)
+		}
+	})
+
+	t.Run("kill_pgrp_zero_confined", func(t *testing.T) {
+		sb, err := New(Spec{
+			Exec: "/world",
+			Args: []string{"kill-pgrp-zero"},
+			Root: worldTree,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		es, err := sb.Wait()
+		if err != nil || !es.Signaled || es.Signal != syscall.SIGKILL || es.Code != 128+int(syscall.SIGKILL) {
+			t.Fatalf("Wait = %+v, %v, want SIGKILL (137)", es, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		limits Limits
+	}{
+		{"orphan_reap_default", Limits{}},
+		{"orphan_reap_with_cpu_and_nofile", Limits{CPUSeconds: 15, MaxFiles: 16}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			sb, err := New(Spec{
+				Exec:   "/world",
+				Args:   []string{"orphan-reap"},
+				Root:   worldTree,
+				Limits: tc.limits,
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			es, err := sb.Wait()
+			if err != nil || es.Code != 0 {
+				t.Fatalf("Wait = %+v, %v (out=%q)", es, err, out.String())
+			}
+			if facts(out.String())["orphan-reaped"] != "true" {
+				t.Fatalf("orphan grandchild was not reaped while payload ran: %q", out.String())
+			}
+		})
+
+		t.Run(tc.name+"_clone_nosigchld", func(t *testing.T) {
+			var out bytes.Buffer
+			sb, err := New(Spec{
+				Exec:   "/world",
+				Args:   []string{"orphan-clone-nosigchld"},
+				Root:   worldTree,
+				Limits: tc.limits,
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			es, err := sb.Wait()
+			if err != nil || es.Code != 0 {
+				t.Fatalf("Wait = %+v, %v (out=%q)", es, err, out.String())
+			}
+			if facts(out.String())["clone-nosigchld-reaped"] != "true" {
+				t.Fatalf("non-SIGCHLD clone(0) orphan was not reaped (__WALL): %q", out.String())
+			}
+		})
+	}
+
+	t.Run("intra_namespace_signals_to_pid1_absorbed", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		sb, err := New(Spec{
+			Exec:   "/world",
+			Args:   []string{"signal-init"},
+			Root:   worldTree,
+			Stdout: &out,
+			Stderr: &errOut,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		es, err := sb.Wait()
+		if err != nil || es.Signaled || es.Code != 42 {
+			t.Fatalf("Wait = %+v, %v (out=%q stderr=%q), want exit 42", es, err, out.String(), errOut.String())
+		}
+		if facts(out.String())["init-survived"] != "true" || errOut.Len() != 0 {
+			t.Fatalf("init survival check failed: out=%q stderr=%q", out.String(), errOut.String())
+		}
+	})
+
+	t.Run("pid1_dumpable_closed_all_threads_hardened_and_zero_fd_leak", func(t *testing.T) {
+		// Deliberately hold an un-marked (non-CLOEXEC) descriptor on the host
+		// across Start to verify neither PID 1 nor the payload inherits it.
+		leakProbe, err := os.Open("/dev/null")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonCloexecFD, err := syscall.Dup(int(leakProbe.Fd()))
+		_ = leakProbe.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(nonCloexecFD)
+
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:   "/world",
+			Args:   []string{"inspect-pid1-and-fds"},
+			Root:   worldTree,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		es, err := sb.Wait()
+		if err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v (out=%q)", es, err, out.String())
+		}
+		f := facts(out.String())
+		if f["self-extra-fds"] != "0" {
+			t.Fatalf("payload inherited extra file descriptors: %q", out.String())
+		}
+		if f["pid1-dumpable-blocked"] != "true" {
+			t.Fatalf("PID 1 /proc/1/{fd,exe,map_files,mem,root,cwd} readable by payload: %q", out.String())
+		}
+		if f["pid1-all-threads-hardened"] != "true" {
+			t.Fatalf("PID 1 sibling runtime threads retained capabilities or lacked seccomp/nnp: %q", out.String())
+		}
+	})
+
+	t.Run("stage2_init_death_reported_without_nil_waiterr", func(t *testing.T) {
+		marker := stage2DeathMarker()
+		if marker == "" {
+			t.Fatal("this binary's own path is unknown")
+		}
+		t.Cleanup(func() { _ = os.Remove(marker) })
+		for _, tc := range []struct {
+			mode     string
+			wantCode string
+		}{
+			{"early", "exit status 4"},
+			{"late", "exit status 5"},
+			{"post-ack", "exit status 6"},
+		} {
+			if err := os.WriteFile(marker, []byte(tc.mode), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			sb, err := New(Spec{
+				Exec:   "/world",
+				Root:   worldTree,
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if err != nil {
+				_ = os.Remove(marker)
+				t.Fatal(err)
+			}
+			err = sb.Start(context.Background())
+			_ = os.Remove(marker)
+			if err == nil || errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), "must not act under "+envInit) || strings.Contains(err.Error(), "(<nil>)") || !strings.Contains(err.Error(), tc.wantCode) {
+				_ = sb.Destroy()
+				t.Fatalf("stage-2 %s death Start = %v, want init breach containing %q without (<nil>)", tc.mode, err, tc.wantCode)
+			}
+			if out.Len() != 0 || sb.Tier() != None {
+				t.Fatalf("payload ran under stage-2 %s death: out=%q tier=%v", tc.mode, out.String(), sb.Tier())
+			}
+		}
+		if cgroupPlacement(t) {
+			var out bytes.Buffer
+			sb, err := New(Spec{
+				Exec:   "/world",
+				Root:   worldTree,
+				Env:    []string{"BIG=" + strings.Repeat("x", 1<<20)},
+				Limits: Limits{MemoryBytes: 512 << 10},
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = sb.Start(context.Background())
+			if err == nil || strings.Contains(err.Error(), "(<nil>)") {
+				_ = sb.Destroy()
+				t.Fatalf("stage-2 pre-exec cgroup OOM Start = %v, want non-nil error without (<nil>)", err)
+			}
+			if out.Len() != 0 || sb.Tier() != None {
+				t.Fatalf("payload ran under stage-2 pre-exec cgroup OOM: out=%q tier=%v", out.String(), sb.Tier())
+			}
+		}
+	})
+
+	t.Run("stdio_eof_tracks_payload_not_init", func(t *testing.T) {
+		runDir := t.TempDir()
+		tree := worldFixture(t, runDir)
+		gateHost := filepath.Join(runDir, "gate")
+
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+
+		sb, err := New(Spec{
+			Exec:       "/world",
+			Args:       []string{"stdio-close", gateHost},
+			Root:       tree,
+			RuntimeDir: runDir,
+			Stdout:     pw,
+			Stderr:     pw,
+		})
+		if err != nil {
+			pw.Close()
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			pw.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		_ = pw.Close()
+		defer sb.Destroy()
+
+		readCh := make(chan string, 1)
+		go func() {
+			data, _ := io.ReadAll(pr)
+			readCh <- string(data)
+		}()
+		select {
+		case got := <-readCh:
+			if strings.TrimSpace(got) != "stdio-ready" {
+				t.Fatalf("stdout before exit = %q, want stdio-ready", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("stdout pipe held open after payload closed FDs 1 and 2")
+		}
+		if err := os.WriteFile(gateHost, []byte("go"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v", es, err)
+		}
+	})
+
+	t.Run("signals_reach_non_init_payload_directly", func(t *testing.T) {
+		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+			var errOut bytes.Buffer
+			sb, err := New(Spec{
+				Exec:   "/world",
+				Args:   []string{"sleep"},
+				Root:   worldTree,
+				Stderr: &errOut,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.Start(context.Background()); err != nil {
+				t.Fatalf("Start(%v): %v", sig, err)
+			}
+			if err := sb.Signal(sig); err != nil {
+				_ = sb.Destroy()
+				t.Fatalf("Signal(%v): %v", sig, err)
+			}
+			es, err := sb.Wait()
+			if err != nil || !es.Signaled || es.Signal != sig || es.Code != 128+int(sig) {
+				t.Fatalf("Wait(%v) = %+v, %v (stderr=%q)", sig, es, err, errOut.String())
+			}
+			if errOut.Len() != 0 {
+				t.Fatalf("Signal(%v) leaked init stderr: %q", sig, errOut.String())
+			}
+		}
+
+		// On a non-Go C binary (/bin/sleep, whose SIGABRT disposition stays
+		// SIG_DFL after startup), Signal(SIGABRT) terminates the payload by
+		// signal without triggering PID 1's runtime.
+		if _, err := os.Stat("/bin/sleep"); err == nil {
+			var errOut bytes.Buffer
+			sbAbrt, err := New(Spec{
+				Exec:   "/bin/sleep",
+				Args:   []string{"60"},
+				Stderr: &errOut,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sbAbrt.Start(context.Background()); err != nil {
+				t.Fatalf("Start(SIGABRT): %v", err)
+			}
+			if err := sbAbrt.Signal(syscall.SIGABRT); err != nil {
+				_ = sbAbrt.Destroy()
+				t.Fatalf("Signal(SIGABRT): %v", err)
+			}
+			es, err := sbAbrt.Wait()
+			if err != nil || !es.Signaled || es.Signal != syscall.SIGABRT || es.Code != 128+int(syscall.SIGABRT) {
+				t.Fatalf("Wait(SIGABRT) = %+v, %v (stderr=%q)", es, err, errOut.String())
+			}
+			if errOut.Len() != 0 {
+				t.Fatalf("Signal(SIGABRT) leaked stderr: %q", errOut.String())
+			}
+		}
+
+		// SIGSTOP + SIGCONT + SIGTERM directly control the payload.
+		sb, err := New(Spec{
+			Exec: "/world",
+			Args: []string{"sleep"},
+			Root: worldTree,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if err := sb.Signal(syscall.SIGSTOP); err != nil {
+			_ = sb.Destroy()
+			t.Fatalf("Signal(SIGSTOP): %v", err)
+		}
+		if err := sb.Signal(syscall.SIGCONT); err != nil {
+			_ = sb.Destroy()
+			t.Fatalf("Signal(SIGCONT): %v", err)
+		}
+		if err := sb.Signal(syscall.SIGTERM); err != nil {
+			_ = sb.Destroy()
+			t.Fatalf("Signal(SIGTERM): %v", err)
+		}
+		es, err := sb.Wait()
+		if err != nil || !es.Signaled || es.Signal != syscall.SIGTERM {
+			t.Fatalf("Wait after STOP/CONT/TERM = %+v, %v", es, err)
+		}
+		if err := sb.Signal(syscall.Signal(0)); !errors.Is(err, os.ErrProcessDone) {
+			t.Fatalf("Signal after Wait = %v, want os.ErrProcessDone", err)
+		}
+	})
+
+	t.Run("small_nofile_and_single_proc_cgroup_and_nonexec_refusal", func(t *testing.T) {
+		for _, maxF := range []uint64{4, 8} {
+			var out bytes.Buffer
+			sb, err := New(Spec{
+				Exec:   "/world",
+				Args:   []string{"nofile"},
+				Root:   worldTree,
+				Limits: Limits{MaxFiles: maxF},
+				Stdout: &out,
+				Stderr: &out,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.Start(context.Background()); err != nil {
+				t.Fatalf("Strong Start(MaxFiles=%d): %v", maxF, err)
+			}
+			want := fmt.Sprintf("nofile=%d/%d", maxF, maxF)
+			if es, err := sb.Wait(); err != nil || es.Code != 0 || !strings.Contains(out.String(), want) {
+				t.Fatalf("Strong Wait(MaxFiles=%d) = %+v, %v (out=%q), want %s", maxF, es, err, out.String(), want)
+			}
+		}
+
+		if cgroupPlacement(t) {
+			if _, err := os.Stat("/bin/sh"); err == nil {
+				var shOut bytes.Buffer
+				sb1, err := New(Spec{
+					Exec:   "/bin/sh",
+					Args:   []string{"-c", "echo single-ok"},
+					Limits: Limits{MaxProcs: 1, MemoryBytes: 64 << 20},
+					Stdout: &shOut,
+					Stderr: &shOut,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sb1.Start(context.Background()); err != nil {
+					t.Fatalf("Start(MaxProcs=1, MemoryBytes=64MiB): %v", err)
+				}
+				es, err := sb1.Wait()
+				if err != nil || es.Code != 0 || strings.TrimSpace(shOut.String()) != "single-ok" {
+					t.Fatalf("Wait(MaxProcs=1) = %+v, %v (out=%q), want exit 0 with single-ok", es, err, shOut.String())
+				}
+				st, err := sb1.Stats()
+				if err != nil || st.Accounting != AccountingCgroups {
+					t.Fatalf("Stats(MaxProcs=1) = %+v, %v, want AccountingCgroups", st, err)
+				}
+			}
+
+			var forkOut bytes.Buffer
+			sbFork, err := New(Spec{
+				Exec:   "/world",
+				Args:   []string{"fork"},
+				Env:    []string{"GOMAXPROCS=1"},
+				Root:   worldTree,
+				Limits: Limits{MaxProcs: 5, MemoryBytes: 64 << 20},
+				Stdout: &forkOut,
+				Stderr: &forkOut,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sbFork.Start(context.Background()); err != nil {
+				t.Fatalf("Start(MaxProcs=5, MemoryBytes=64MiB): %v", err)
+			}
+			esFork, err := sbFork.Wait()
+			if err != nil || esFork.Code != 0 {
+				t.Fatalf("Wait(MaxProcs=5) = %+v, %v (out=%q)", esFork, err, forkOut.String())
+			}
+			stFork, err := sbFork.Stats()
+			if err != nil || stFork.Accounting != AccountingCgroups || stFork.ForksRefused == 0 {
+				t.Fatalf("Stats(MaxProcs=5) = %+v, %v (out=%q), want AccountingCgroups with ForksRefused > 0", stFork, err, forkOut.String())
+			}
+		}
+	})
+
+	t.Run("rlimit_nproc_exact_budget_and_orphan_churn", func(t *testing.T) {
+		forceRlimitAccounting(t)
+		if _, err := os.Stat("/bin/sh"); err != nil {
+			t.Skip("no /bin/sh available")
+		}
+
+		var churnOut bytes.Buffer
+		sbChurn, err := New(Spec{
+			Exec:   "/bin/sh",
+			Args:   []string{"-c", `i=0; while [ "$i" -lt 30 ]; do (/bin/sh -c '(/bin/true >/dev/null 2>&1 &)'); i=$((i+1)); done; while set -- /proc/[0-9]*; [ "$#" -gt 2 ]; do :; done; echo churn-ok=true`},
+			Limits: Limits{MemoryBytes: 32 << 20, CPUSeconds: 15},
+			Stdout: &churnOut,
+			Stderr: &churnOut,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sbChurn.Start(context.Background()); err != nil {
+			t.Fatalf("Start(rlimits orphan-churn): %v", err)
+		}
+		if es, err := sbChurn.Wait(); err != nil || es.Code != 0 || facts(churnOut.String())["churn-ok"] != "true" {
+			t.Fatalf("Wait(rlimits orphan-churn) = %+v, %v (out=%q)", es, err, churnOut.String())
+		}
+		if st, err := sbChurn.Stats(); err != nil || st.Accounting != AccountingRlimits {
+			t.Fatalf("Stats(rlimits orphan-churn) = %+v, %v, want AccountingRlimits", st, err)
+		}
+
+		if !kernelAtLeast(5, 14) {
+			return
+		}
+
+		// MaxProcs=1 under RLIMIT_NPROC: single-threaded payload runs cleanly.
+		var out1 bytes.Buffer
+		sb1, err := New(Spec{
+			Exec: "/bin/sh",
+			Args: []string{"-c", `echo "maxprocs1-ran=true"`},
+			Limits: Limits{
+				MaxProcs: 1,
+			},
+			Stdout: &out1,
+			Stderr: &out1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb1.Start(context.Background()); err != nil {
+			t.Fatalf("Start(RLIMIT_NPROC MaxProcs=1): %v", err)
+		}
+		if es1, err := sb1.Wait(); err != nil || es1.Code != 0 || facts(out1.String())["maxprocs1-ran"] != "true" {
+			t.Fatalf("Wait(RLIMIT_NPROC MaxProcs=1) = %+v, %v (out=%q)", es1, err, out1.String())
+		}
+
+		// Exact-to-the-task RLIMIT_NPROC budget check past 60ms sysmon retake:
+		// verifies /proc/1/task stays constant, all (8 - selfTasks) single-thread
+		// children succeed, and child (8 - selfTasks + 1) fails with EAGAIN.
+		var outExact bytes.Buffer
+		sbExact, err := New(Spec{
+			Exec:   "/world",
+			Args:   []string{"exact-nproc", "8"},
+			Env:    []string{"GOMAXPROCS=1"},
+			Root:   worldTree,
+			Limits: Limits{MaxProcs: 8},
+			Stdout: &outExact,
+			Stderr: &outExact,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sbExact.Start(context.Background()); err != nil {
+			t.Fatalf("Start(RLIMIT_NPROC exact-nproc): %v", err)
+		}
+		esExact, err := sbExact.Wait()
+		if err != nil || esExact.Code != 0 {
+			t.Fatalf("Wait(RLIMIT_NPROC exact-nproc) = %+v, %v (out=%q)", esExact, err, outExact.String())
+		}
+		fExact := facts(outExact.String())
+		if fExact["init-tasks-stable"] != "true" || fExact["all-allowed-ok"] != "true" || fExact["extra-refused-eagain"] != "true" {
+			t.Fatalf("RLIMIT_NPROC exact-nproc facts = %v (out=%q)", fExact, outExact.String())
+		}
+	})
+
+	t.Run("caller_hard_nofile_below_64", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := exec.Command(exe, "-test.run=^TestHelperHardNofile40$")
+		child.Env = append(os.Environ(), "SANDBOX_TEST_HARD_NOFILE40=1")
+		out, err := child.CombinedOutput()
+		if err != nil {
+			t.Fatalf("TestHelperHardNofile40 failed: %v\n%s", err, out)
+		}
+	})
+}
+
+func TestHelperHardNofile40(t *testing.T) {
+	if os.Getenv("SANDBOX_TEST_HARD_NOFILE40") != "1" {
+		return
+	}
+	requireTree(t)
+	requireUserns(t)
+
+	var orig syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
+		t.Fatal(err)
+	}
+	if orig.Max < 40 {
+		t.Skipf("RLIMIT_NOFILE.Max = %d < 40", orig.Max)
+	}
+	// Lower BOTH Cur and Max to 40 so Go's stdlib syscall.init() in the
+	// re-exec'd _SANDBOX_INIT=1 and _SANDBOX_INIT=2 children cannot raise
+	// RLIMIT_NOFILE back above 64, genuinely exercising the <64 relocation
+	// fallback end-to-end.
+	hardLow := syscall.Rlimit{Cur: 40, Max: 40}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &hardLow); err != nil {
+		t.Fatalf("Setrlimit(40/40): %v", err)
+	}
+
+	var out bytes.Buffer
+	sb, err := New(Spec{
+		Exec:   "/world",
+		Args:   []string{"session"},
+		Root:   worldTree,
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.Start(context.Background()); err != nil {
+		t.Fatalf("Start under hard RLIMIT_NOFILE=40: %v", err)
+	}
+	if es, err := sb.Wait(); err != nil || es.Code != 0 {
+		t.Fatalf("Wait under hard RLIMIT_NOFILE=40 = %+v, %v (out=%q)", es, err, out.String())
+	}
+
+	nonExec := filepath.Join(t.TempDir(), "not-exec-hard-nofile")
+	if err := os.WriteFile(nonExec, []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sbBad, err := New(Spec{Exec: nonExec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sbBad.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
+		_ = sbBad.Destroy()
+		t.Fatalf("non-executable Start under hard RLIMIT_NOFILE=40 = %v, want ErrUndeliverable", err)
+	}
+}
+
+// TestStrongAsInitPID1SemanticsAndRowRefusals verifies Spec.AsInit=true:
+//   - on Strong, the payload runs directly as PID 1 in its own session,
+//     sees only PID 1 in /proc, adopts reparented orphans itself, keeps
+//     kill(0, SIGKILL) inside the sandbox, and ignores uncaught SIGTERM
+//     per Linux PID-1 SIGNAL_UNKILLABLE until Destroy tears the namespace down;
+//   - on Linux OS and Minimal rows (which have no PID namespace), Start
+//     refuses AsInit upfront with ErrUndeliverable.
+func TestStrongAsInitPID1SemanticsAndRowRefusals(t *testing.T) {
+	requireTree(t)
+
+	t.Run("strong_as_init", func(t *testing.T) {
+		requireUserns(t)
+
+		var out bytes.Buffer
+		sb, err := New(Spec{
+			Exec:   "/world",
+			Args:   []string{"session"},
+			Root:   worldTree,
+			AsInit: true,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if es, err := sb.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait = %+v, %v (out=%q)", es, err, out.String())
+		}
+		f := facts(out.String())
+		if f["pid"] != "1" || f["ppid"] != "0" || f["pgid"] != "1" || f["sid"] != "1" {
+			t.Fatalf("AsInit session facts = %v, want pid=1 ppid=0 pgid=1 sid=1", f)
+		}
+
+		// /world full probe under AsInit sees proc-pids == "1".
+		out.Reset()
+		sbWorld, err := New(Spec{
+			Exec:   "/world",
+			Root:   worldTree,
+			AsInit: true,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sbWorld.Start(context.Background()); err != nil {
+			t.Fatalf("Start(/world AsInit): %v", err)
+		}
+		if es, err := sbWorld.Wait(); err != nil || es.Code != 0 {
+			t.Fatalf("Wait(/world AsInit) = %+v, %v", es, err)
+		}
+		if gotPids := facts(out.String())["proc-pids"]; gotPids != "1" {
+			t.Fatalf("AsInit proc-pids = %q, want 1", gotPids)
+		}
+
+		// Orphaned grandchildren reparent directly to the payload (PID 1).
+		out.Reset()
+		sbOrphan, err := New(Spec{
+			Exec:   "/world",
+			Args:   []string{"orphan-as-init"},
+			Root:   worldTree,
+			AsInit: true,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sbOrphan.Start(context.Background()); err != nil {
+			t.Fatalf("Start(orphan-as-init): %v", err)
+		}
+		if es, err := sbOrphan.Wait(); err != nil || es.Code != 0 || facts(out.String())["adopted-reaped"] != "true" {
+			t.Fatalf("Wait(orphan-as-init) = %+v, %v (out=%q)", es, err, out.String())
+		}
+
+		// kill(0, SIGKILL) inside AsInit stays confined to PGID 1 inside the
+		// sandbox (never reaching the caller's process group), while PID 1
+		// itself ignores intra-namespace SIGKILL per pid_namespaces(7).
+		out.Reset()
+		sbKill0, err := New(Spec{
+			Exec:   "/world",
+			Args:   []string{"kill-pgrp-zero"},
+			Root:   worldTree,
+			AsInit: true,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sbKill0.Start(context.Background()); err != nil {
+			t.Fatalf("Start(kill-pgrp-zero AsInit): %v", err)
+		}
+		if es, err := sbKill0.Wait(); err != nil || es.Code != 0 || facts(out.String())["survived-kill0"] != "true" {
+			t.Fatalf("Wait(kill-pgrp-zero AsInit) = %+v, %v (out=%q), want exit 0 with survived-kill0=true", es, err, out.String())
+		}
+
+		// Uncaught default-disposition SIGTERM on PID 1 (/bin/sleep) is ignored
+		// by the kernel until Destroy kills the namespace.
+		if _, err := os.Stat("/bin/sleep"); err == nil {
+			sbSleep, err := New(Spec{
+				Exec:   "/bin/sleep",
+				Args:   []string{"60"},
+				AsInit: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sbSleep.Start(context.Background()); err != nil {
+				t.Fatalf("Start(/bin/sleep AsInit): %v", err)
+			}
+			if err := sbSleep.Signal(syscall.SIGTERM); err != nil {
+				_ = sbSleep.Destroy()
+				t.Fatalf("Signal(SIGTERM AsInit): %v", err)
+			}
+			waitDone := make(chan struct{})
+			go func() {
+				_, _ = sbSleep.Wait()
+				close(waitDone)
+			}()
+			select {
+			case <-waitDone:
+				t.Fatal("AsInit PID 1 /bin/sleep terminated on uncaught SIGTERM")
+			case <-time.After(150 * time.Millisecond):
+			}
+			if err := sbSleep.Destroy(); err != nil {
+				t.Fatalf("Destroy(/bin/sleep AsInit): %v", err)
+			}
+			<-waitDone
+		}
+	})
+
+	t.Run("os_row_refuses_as_init", func(t *testing.T) {
+		osHost(t)
+		sb, err := New(Spec{
+			Exec:   filepath.Join(worldTree, "world"),
+			AsInit: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
+			_ = sb.Destroy()
+			t.Fatalf("OS row Start(AsInit) = %v, want ErrUndeliverable", err)
+		}
+	})
+
+	t.Run("minimal_row_refuses_as_init", func(t *testing.T) {
+		overrideMinimal(t)
+		sb, err := New(Spec{
+			Exec:    filepath.Join(worldTree, "world"),
+			Network: true,
+			AsInit:  true,
+			Limits:  Limits{CPUSeconds: 10},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Start(context.Background()); !errors.Is(err, ErrUndeliverable) {
+			_ = sb.Destroy()
+			t.Fatalf("Minimal row Start(AsInit) = %v, want ErrUndeliverable", err)
+		}
+	})
+}
+
+type badSignal struct{}
+
+func (badSignal) String() string { return "bad" }
+func (badSignal) Signal()        {}
+
+func TestSupervisedInitHelpersUnit(t *testing.T) {
+	// moveRawFDHigh & moveFileHigh
+	if got, err := moveRawFDHigh(-1); err != nil || got != -1 {
+		t.Fatalf("moveRawFDHigh(-1) = %d, %v; want -1, nil", got, err)
+	}
+	if got, err := moveRawFDHigh(0); err != nil || got != -1 {
+		t.Fatalf("moveRawFDHigh(0) = %d, %v; want -1, nil", got, err)
+	}
+	if got, err := moveFileHigh(nil); err != nil || got != -1 {
+		t.Fatalf("moveFileHigh(nil) = %d, %v; want -1, nil", got, err)
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origR := int(pr.Fd())
+	highR, err := moveFileHigh(pr)
+	if err != nil || highR < 64 {
+		if highR > 0 {
+			_ = syscall.Close(highR)
+		}
+		_ = pw.Close()
+		t.Fatalf("moveFileHigh = %d, %v, want >= 64 (orig=%d)", highR, err, origR)
+	}
+	flags, err := unix.FcntlInt(uintptr(highR), unix.F_GETFD, 0)
+	if err != nil || flags&unix.FD_CLOEXEC == 0 {
+		_ = syscall.Close(highR)
+		_ = pw.Close()
+		t.Fatalf("moveFileHigh FD_CLOEXEC missing: flags=%#x err=%v", flags, err)
+	}
+	rawR, rawW, err := os.Pipe()
+	if err != nil {
+		_ = syscall.Close(highR)
+		_ = pw.Close()
+		t.Fatal(err)
+	}
+	rawWFD, err := syscall.Dup(int(rawW.Fd()))
+	_ = rawW.Close()
+	if err != nil {
+		_ = rawR.Close()
+		_ = syscall.Close(highR)
+		_ = pw.Close()
+		t.Fatal(err)
+	}
+	highW, err := moveRawFDHigh(rawWFD)
+	if err != nil || highW < 64 {
+		if highW > 0 {
+			_ = syscall.Close(highW)
+		}
+		_ = rawR.Close()
+		_ = syscall.Close(highR)
+		_ = pw.Close()
+		t.Fatalf("moveRawFDHigh = %d, %v, want >= 64", highW, err)
+	}
+	if err := writeStatusFD(-1, "ignored"); err != nil {
+		t.Fatalf("writeStatusFD(-1) = %v, want nil", err)
+	}
+	if err := writeStatusFD(highW, "ok"); err != nil {
+		t.Fatalf("writeStatusFD(valid) = %v", err)
+	}
+	_ = syscall.Close(highW)
+	gotStatus, err := io.ReadAll(rawR)
+	_ = rawR.Close()
+	if err != nil || string(gotStatus) != "ok" {
+		t.Fatalf("read status = %q, %v; want ok", gotStatus, err)
+	}
+	_ = syscall.Close(highR)
+	highPW, err := moveFileHigh(pw)
+	if err != nil {
+		t.Fatalf("moveFileHigh(pw): %v", err)
+	}
+	if err := writeStatusFD(highPW, "broken"); !errors.Is(err, syscall.EPIPE) {
+		_ = syscall.Close(highPW)
+		t.Fatalf("writeStatusFD(closed reader) = %v, want EPIPE", err)
+	}
+	_ = syscall.Close(highPW)
+
+	// Exercise dupFDHigh <64 fallback in-process (after syscall.init) and
+	// error path on invalid descriptor, plus parseSupervisorFDs validation.
+	if _, err := moveRawFDHigh(999999); err == nil {
+		t.Fatal("moveRawFDHigh(invalid fd) = nil, want EBADF")
+	}
+	var origRL syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &origRL); err != nil {
+		t.Fatal(err)
+	}
+	if origRL.Max >= 40 {
+		lowRL := syscall.Rlimit{Cur: 40, Max: origRL.Max}
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lowRL); err != nil {
+			t.Fatal(err)
+		}
+		rLow, wLow, perr := os.Pipe()
+		if perr != nil {
+			_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &origRL)
+			t.Fatal(perr)
+		}
+		relocFile, ferr := moveFileHigh(rLow)
+		rawWLow, derr := syscall.Dup(int(wLow.Fd()))
+		_ = wLow.Close()
+		var relocRaw int
+		var rerr error
+		if derr == nil {
+			relocRaw, rerr = moveRawFDHigh(rawWLow)
+		}
+		_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &origRL)
+		if ferr != nil || relocFile < minRelocatedFD || relocFile >= 40 {
+			if relocFile > 0 {
+				_ = syscall.Close(relocFile)
+			}
+			if relocRaw > 0 {
+				_ = syscall.Close(relocRaw)
+			}
+			t.Fatalf("moveFileHigh under Cur=40 = %d, %v; want in [%d, 40)", relocFile, ferr, minRelocatedFD)
+		}
+		if derr != nil || rerr != nil || relocRaw < minRelocatedFD || relocRaw >= 40 {
+			_ = syscall.Close(relocFile)
+			if relocRaw > 0 {
+				_ = syscall.Close(relocRaw)
+			}
+			t.Fatalf("moveRawFDHigh under Cur=40 = %d, %v (dup=%v); want in [%d, 40)", relocRaw, rerr, derr, minRelocatedFD)
+		}
+		_ = syscall.Close(relocFile)
+		_ = syscall.Close(relocRaw)
+	}
+	for _, badSpec := range []string{"", "1,2,3", "a,b,c,d,e,f", "-1,-1,2,6,7,8"} {
+		if _, _, _, _, _, _, ok := parseSupervisorFDs(badSpec); ok {
+			t.Fatalf("parseSupervisorFDs(%q) = true, want false", badSpec)
+		}
+	}
+	if s, e, r, w, b, a, ok := parseSupervisorFDs("-1,12,13,14,15,16"); !ok || s != -1 || e != 12 || r != 13 || w != 14 || b != 15 || a != 16 {
+		t.Fatalf("parseSupervisorFDs(valid) = %d,%d,%d,%d,%d,%d,%v", s, e, r, w, b, a, ok)
+	}
+
+	// countTasksAt & adjustSupervisedLateRlimits & parsePositiveDecimalBytes
+	if tasks, err := countTasksAt("/proc/self/task"); err != nil || tasks == 0 {
+		t.Fatalf("countTasksAt(/proc/self/task) = %d, %v; want >= 1", tasks, err)
+	}
+	if _, err := countTasksAt(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("countTasksAt(missing) = nil, want error")
+	}
+	emptyTasksDir := t.TempDir()
+	if _, err := countTasksAt(emptyTasksDir); err == nil {
+		t.Fatal("countTasksAt(empty) = nil, want error")
+	}
+	for _, bad := range []string{"", "0", "abc", "12x", "99999999999999999999999"} {
+		if got, ok := parsePositiveDecimalBytes([]byte(bad)); ok {
+			t.Fatalf("parsePositiveDecimalBytes(%q) = %d, true; want false", bad, got)
+		}
+	}
+	if got, ok := parsePositiveDecimalBytes([]byte("42")); !ok || got != 42 {
+		t.Fatalf("parsePositiveDecimalBytes(42) = %d, %v; want 42, true", got, ok)
+	}
+	if got := adjustSupervisedLateRlimits(nil, 4); len(got) != 0 {
+		t.Fatalf("adjustSupervisedLateRlimits(nil) = %v", got)
+	}
+	mountsFile := filepath.Join(t.TempDir(), "mounts")
+	if err := os.WriteFile(mountsFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := selectBounds(context.Background(), Limits{MaxFiles: 16, MaxProcs: 6}, &nslinux.Hierarchy{
+		Root:           filepath.Join(t.TempDir(), "none"),
+		ProcMounts:     mountsFile,
+		ProcSelfCgroup: filepath.Join(t.TempDir(), "self"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same := adjustSupervisedLateRlimits(b.late, 0); len(same) != len(b.late) {
+		t.Fatalf("adjustSupervisedLateRlimits(initTasks=0) len=%d", len(same))
+	}
+	adj := adjustSupervisedLateRlimits(b.late, 5)
+	for _, lim := range adj {
+		switch lim.Resource {
+		case unix.RLIMIT_NOFILE:
+			if lim.Cur != 16 || lim.Max != 16 {
+				t.Fatalf("RLIMIT_NOFILE mutated: %+v", lim)
+			}
+		case unix.RLIMIT_NPROC:
+			if lim.Cur != 11 || lim.Max != 11 {
+				t.Fatalf("RLIMIT_NPROC = %+v, want 11/11", lim)
+			}
+		}
+	}
+	bOverflow := append(b.late[:0:0], b.late...)
+	for i := range bOverflow {
+		if bOverflow[i].Resource == unix.RLIMIT_NPROC {
+			bOverflow[i].Cur = ^uint64(0) - 2
+			bOverflow[i].Max = ^uint64(0) - 1
+		}
+	}
+	adjOverflow := adjustSupervisedLateRlimits(bOverflow, 5)
+	for _, lim := range adjOverflow {
+		if lim.Resource == unix.RLIMIT_NPROC && (lim.Cur != ^uint64(0) || lim.Max != ^uint64(0)) {
+			t.Fatalf("RLIMIT_NPROC overflow clamp = %+v, want MaxUint64", lim)
+		}
+	}
+
+	// Fail-closed Wait when supervisor init exits non-signaled without writing
+	// a payload exit report frame (never forging init's exit code as payload's).
+	if _, err := os.Stat("/bin/sh"); err == nil {
+		er, ew, perr := os.Pipe()
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		_ = ew.Close()
+		fakeInit := exec.Command("/bin/sh", "-c", "exit 143")
+		if serr := fakeInit.Start(); serr != nil {
+			_ = er.Close()
+			t.Fatal(serr)
+		}
+		fakeSB := &linuxSandbox{
+			cmd:   fakeInit,
+			exitR: er,
+			sigFD: -1,
+		}
+		if es, werr := fakeSB.Wait(); werr == nil {
+			t.Fatalf("Wait on unreported non-signaled supervisor exit = %+v, nil; want error", es)
+		}
+	}
+
+	// serveSupervisedSignals ESRCH when already reaped & invalid signal errno
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd0Open, fd1Open := true, true
+	t.Cleanup(func() {
+		if fd0Open {
+			_ = syscall.Close(fds[0])
+		}
+		if fd1Open {
+			_ = syscall.Close(fds[1])
+		}
+	})
+	var cmu sync.Mutex
+	reapedFlag := false
+	srvDone := make(chan struct{})
+	srvReady := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		serveSupervisedSignals(fds[1], os.Getpid(), &cmu, &reapedFlag, srvReady)
+	}()
+	<-srvReady
+	// Signal 0 on live self succeeds (errno 0).
+	var req [4]byte
+	var resp [4]byte
+	binary.LittleEndian.PutUint32(req[:], 0)
+	if _, err := syscall.Write(fds[0], req[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syscall.Read(fds[0], resp[:]); err != nil || binary.LittleEndian.Uint32(resp[:]) != 0 {
+		t.Fatalf("serveSupervisedSignals(sig 0) = %d, %v; want 0", binary.LittleEndian.Uint32(resp[:]), err)
+	}
+	// Mark childReaped -> returns ESRCH.
+	cmu.Lock()
+	reapedFlag = true
+	cmu.Unlock()
+	if _, err := syscall.Write(fds[0], req[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syscall.Read(fds[0], resp[:]); err != nil || syscall.Errno(int32(binary.LittleEndian.Uint32(resp[:]))) != syscall.ESRCH {
+		t.Fatalf("serveSupervisedSignals(reaped) = %d, %v; want ESRCH", binary.LittleEndian.Uint32(resp[:]), err)
+	}
+	fd0Open = false
+	_ = syscall.Close(fds[0])
+	<-srvDone
+	fd1Open = false
+	_ = syscall.Close(fds[1])
+
+	// Unsupported signal type & invalid signal errno on supervised sandbox
+	requireTree(t)
+	requireUserns(t)
+	sb, err := New(Spec{Exec: "/world", Args: []string{"sleep"}, Root: worldTree})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sb.Destroy()
+	if err := sb.Signal(badSignal{}); err == nil {
+		t.Fatal("Signal(badSignal) = nil, want error")
+	}
+	if err := sb.Signal(syscall.Signal(9999)); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("Signal(9999) = %v, want EINVAL", err)
+	}
 }

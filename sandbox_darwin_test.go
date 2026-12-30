@@ -328,6 +328,7 @@ func TestMinimalRefusesUndeliverable(t *testing.T) {
 	for name, mutate := range map[string]func(*Spec){
 		"a root":           func(s *Spec) { s.Root = rootTree(t); s.Exec = "/payload" },
 		"a hostname":       func(s *Spec) { s.Hostname = "box" },
+		"as init":          func(s *Spec) { s.AsInit = true },
 		"a denied network": func(s *Spec) { s.Network = false },
 		"a read-only grant": func(s *Spec) {
 			s.PathGrants = []PathGrant{{Path: t.TempDir(), Access: ReadOnly}}
@@ -693,6 +694,7 @@ func TestStartRefusals(t *testing.T) {
 		"a missing entrypoint":        {func(s *Spec) { s.Exec = filepath.Join(t.TempDir(), "nope") }, true},
 		"a relative entrypoint":       {func(s *Spec) { s.Exec = "relative" }, false},
 		"a hostname":                  {func(s *Spec) { s.Hostname = "box" }, false},
+		"as init":                     {func(s *Spec) { s.AsInit = true }, false},
 		"an absent working directory": {func(s *Spec) { s.WorkDir = filepath.Join(t.TempDir(), "absent") }, true},
 	}
 	for name, c := range cases {
