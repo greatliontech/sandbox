@@ -4,12 +4,16 @@ package nslinux
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
+	"github.com/greatliontech/sandbox/internal/testdemand"
 	"golang.org/x/sys/unix"
 )
 
@@ -584,5 +588,898 @@ func TestStatUIDFollowsSymlinks(t *testing.T) {
 	}
 	if _, err := statUID(danglingLink); !errors.Is(err, unix.ENOENT) {
 		t.Fatalf("statUID(danglingLink) = %v, want ENOENT (confirming unix.Stat rather than unix.Lstat)", err)
+	}
+}
+
+func TestStageRootValidationAndDiskRefusals(t *testing.T) {
+	if _, err := buildStageTrie([]StageTarget{
+		{Rel: "src", Dir: true},
+		{Rel: "mnt/sub/work", Dir: true},
+		{Rel: "etc/app.conf", Dir: false},
+		{Rel: "max/" + strings.Repeat("a", 255), Dir: true},
+	}); err != nil {
+		t.Fatalf("buildStageTrie(valid): %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		targets   []StageTarget
+		wantErr   string
+		wantErrno syscall.Errno
+	}{
+		{"empty rel", []StageTarget{{Rel: ""}}, "invalid target", 0},
+		{"leading slash", []StageTarget{{Rel: "/src"}}, "invalid target", 0},
+		{"nul byte", []StageTarget{{Rel: "src\x00bad"}}, "invalid target", 0},
+		{"trailing slash", []StageTarget{{Rel: "src/"}}, "unclean target", 0},
+		{"double slash", []StageTarget{{Rel: "src//sub"}}, "unclean target", 0},
+		{"dot", []StageTarget{{Rel: "."}}, "unclean target", 0},
+		{"nested dot", []StageTarget{{Rel: "src/."}}, "unclean target", 0},
+		{"dotdot", []StageTarget{{Rel: ".."}}, "unclean target", 0},
+		{"nested dotdot", []StageTarget{{Rel: "src/.."}}, "unclean target", 0},
+		{"segment over 255", []StageTarget{{Rel: "mnt/" + strings.Repeat("a", 256)}}, "", unix.ENAMETOOLONG},
+		{"proc root", []StageTarget{{Rel: "proc"}}, "overlaps substrate /proc", 0},
+		{"proc child", []StageTarget{{Rel: "proc/self"}}, "overlaps substrate /proc", 0},
+		{"dev root", []StageTarget{{Rel: "dev"}}, "overlaps substrate /dev", 0},
+		{"dev child", []StageTarget{{Rel: "dev/null"}}, "overlaps substrate /dev", 0},
+		{"duplicate targets", []StageTarget{{Rel: "src", Dir: true}, {Rel: "src", Dir: false}}, "overlapping target", 0},
+		{"parent then child", []StageTarget{{Rel: "a", Dir: true}, {Rel: "a/b", Dir: true}}, "overlapping target", 0},
+		{"child then parent", []StageTarget{{Rel: "a/b", Dir: true}, {Rel: "a", Dir: true}}, "overlapping target", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := StageRoot(canonTempDir(t), tc.targets)
+			if err == nil {
+				t.Fatalf("StageRoot(%+v) succeeded, want error", tc.targets)
+			}
+			if tc.wantErrno != 0 && !errors.Is(err, tc.wantErrno) {
+				t.Fatalf("StageRoot(%+v) = %v, want %v", tc.targets, err, tc.wantErrno)
+			}
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("StageRoot(%+v) = %v, want %q", tc.targets, err, tc.wantErr)
+			}
+		})
+	}
+
+	base := canonTempDir(t)
+	missingRoot := filepath.Join(base, "absent")
+	if err := StageRoot(missingRoot, nil); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("StageRoot(missing root) = %v, want ENOENT", err)
+	}
+	if err := StageRoot("relative/root", nil); !errors.Is(err, unix.EINVAL) {
+		t.Fatalf("StageRoot(relative root) = %v, want EINVAL", err)
+	}
+	fileRoot := filepath.Join(base, "file")
+	if err := os.WriteFile(fileRoot, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := StageRoot(fileRoot, nil); !errors.Is(err, unix.ENOTDIR) {
+		t.Fatalf("StageRoot(file root) = %v, want ENOTDIR", err)
+	}
+	linkRoot := filepath.Join(base, "link-root")
+	if err := os.Symlink(base, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := StageRoot(linkRoot, nil); !errors.Is(err, unix.ENOTDIR) && !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("StageRoot(symlink root) = %v, want ENOTDIR or ELOOP", err)
+	}
+	if os.Geteuid() != 0 {
+		closedRoot := filepath.Join(base, "closed-root")
+		if err := os.Mkdir(closedRoot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(closedRoot, 0o700) })
+		if err := StageRoot(closedRoot, nil); !errors.Is(err, unix.EACCES) {
+			t.Fatalf("StageRoot(0000 root) = %v, want EACCES", err)
+		}
+		if err := StageRoot(canonTempDir(t), nil); !errors.Is(err, unix.EPERM) {
+			t.Fatalf("StageRoot(unprivileged tmpfs) = %v, want EPERM", err)
+		}
+	}
+
+	root := canonTempDir(t)
+	if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc", "existing"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nowhere", filepath.Join(root, "etc", "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("etc", filepath.Join(root, "link-dir")); err != nil {
+		t.Fatal(err)
+	}
+	// Target already existing on disk (regular file or dangling symlink) fails closed.
+	for _, rel := range []string{"etc/existing", "etc/dangling"} {
+		if err := StageRoot(root, []StageTarget{{Rel: rel, Dir: false}}); err == nil || !strings.Contains(err.Error(), "exists on disk") {
+			t.Fatalf("StageRoot(existing target %s) = %v, want exists on disk", rel, err)
+		}
+	}
+	// Intermediate ancestor that is a regular file or symlink fails closed via Openat.
+	if err := StageRoot(root, []StageTarget{{Rel: "etc/existing/sub", Dir: true}}); !errors.Is(err, unix.ENOTDIR) {
+		t.Fatalf("StageRoot(file ancestor) = %v, want ENOTDIR", err)
+	}
+	if err := StageRoot(root, []StageTarget{{Rel: "link-dir/sub", Dir: true}}); !errors.Is(err, unix.ENOTDIR) && !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("StageRoot(symlink ancestor) = %v, want ENOTDIR or ELOOP", err)
+	}
+}
+
+func canonTempDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func openFDCount(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ents)
+}
+
+func TestPinnedOpenAndBindNoFollowRefusals(t *testing.T) {
+	base := canonTempDir(t)
+	realDir := filepath.Join(base, "real-dir")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(base, "real-file")
+	if err := os.WriteFile(realFile, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hostSecretDir := filepath.Join(base, "host-secret-dir")
+	if err := os.Mkdir(hostSecretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostSecretFile := filepath.Join(base, "host-secret-file")
+	if err := os.WriteFile(hostSecretFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkToDir := filepath.Join(base, "link-to-dir")
+	if err := os.Symlink(hostSecretDir, linkToDir); err != nil {
+		t.Fatal(err)
+	}
+	linkToFile := filepath.Join(base, "link-to-file")
+	if err := os.Symlink(hostSecretFile, linkToFile); err != nil {
+		t.Fatal(err)
+	}
+	danglingLink := filepath.Join(base, "dangling")
+	if err := os.Symlink(filepath.Join(base, "nowhere"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	baseFD, err := unix.Open(base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(baseFD)
+
+	beforeFDs := openFDCount(t)
+
+	// Valid positive controls for openPinnedAt.
+	dirFD, err := openPinnedAt(baseFD, "real-dir", true)
+	if err != nil {
+		t.Fatalf("openPinnedAt(real-dir, true): %v", err)
+	}
+	_ = unix.Close(dirFD)
+
+	fileFD, err := openPinnedAt(baseFD, "real-file", false)
+	if err != nil {
+		t.Fatalf("openPinnedAt(real-file, false): %v", err)
+	}
+	_ = unix.Close(fileFD)
+
+	for _, tc := range []struct {
+		name      string
+		entry     string
+		wantDir   bool
+		wantErrno syscall.Errno
+	}{
+		{"missing entry", "missing", true, unix.ENOENT},
+		{"symlink to dir when wantDir=true", "link-to-dir", true, unix.ELOOP},
+		{"symlink to dir when wantDir=false", "link-to-dir", false, unix.ELOOP},
+		{"symlink to file when wantDir=false", "link-to-file", false, unix.ELOOP},
+		{"symlink to file when wantDir=true", "link-to-file", true, unix.ELOOP},
+		{"dangling symlink", "dangling", false, unix.ELOOP},
+		{"file when wantDir=true", "real-file", true, unix.ENOTDIR},
+		{"dir when wantDir=false", "real-dir", false, unix.EISDIR},
+	} {
+		fd, err := openPinnedAt(baseFD, tc.entry, tc.wantDir)
+		if !errors.Is(err, tc.wantErrno) || fd != -1 {
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+			t.Fatalf("%s: openPinnedAt(%q, %v) = (%d, %v), want (-1, %v)", tc.name, tc.entry, tc.wantDir, fd, err, tc.wantErrno)
+		}
+	}
+
+	// bindPinnedAt closes srcFD when dstFD lookup fails and fails closed on srcFD faults.
+	if err := bindPinnedAt(baseFD, "link-to-dir", baseFD, "real-dir", true); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("bindPinnedAt(symlink src): %v, want ELOOP", err)
+	}
+	if err := bindPinnedAt(baseFD, "real-dir", baseFD, "link-to-dir", true); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("bindPinnedAt(symlink dst): %v, want ELOOP", err)
+	}
+	if err := bindPinnedAt(baseFD, "real-dir", baseFD, "missing", true); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("bindPinnedAt(missing dst): %v, want ENOENT", err)
+	}
+
+	// Tree fixture for BindMountNoFollowInRoot refusal matrix.
+	root := filepath.Join(base, "root")
+	for _, d := range []string{
+		filepath.Join(root, "sub", "target-dir"),
+		filepath.Join(base, "src-parent", "src-dir"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "target-file"), []byte("stub"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "file-mid"), []byte("mid"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hostSecretDir, filepath.Join(root, "link-mid")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hostSecretDir, filepath.Join(root, "sub", "link-leaf-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hostSecretFile, filepath.Join(root, "sub", "link-leaf-file")); err != nil {
+		t.Fatal(err)
+	}
+	srcDir := filepath.Join(base, "src-parent", "src-dir")
+	srcFile := filepath.Join(base, "src-parent", "src-file")
+	if err := os.WriteFile(srcFile, []byte("src"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcParentLink := filepath.Join(base, "src-parent-link")
+	if err := os.Symlink(hostSecretDir, srcParentLink); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		src       string
+		root      string
+		relTarget string
+		wantErrno syscall.Errno
+	}{
+		{"empty root", srcDir, "", "sub/target-dir", unix.EINVAL},
+		{"relative root", srcDir, "rel/root", "sub/target-dir", unix.EINVAL},
+		{"nul in root", srcDir, root + "\x00bad", "sub/target-dir", unix.EINVAL},
+		{"missing root", srcDir, filepath.Join(base, "no-such-root"), "sub/target-dir", unix.ENOENT},
+		{"symlink root", srcDir, linkToDir, "sub/target-dir", unix.ELOOP},
+		{"file root", srcDir, realFile, "sub/target-dir", unix.ENOTDIR},
+		{"empty relTarget", srcDir, root, "", unix.EINVAL},
+		{"leading slash relTarget", srcDir, root, "/sub/target-dir", unix.EINVAL},
+		{"trailing slash relTarget", srcDir, root, "sub/target-dir/", unix.EINVAL},
+		{"double slash relTarget", srcDir, root, "sub//target-dir", unix.EINVAL},
+		{"dot relTarget", srcDir, root, ".", unix.EINVAL},
+		{"nested dot relTarget", srcDir, root, "sub/./target-dir", unix.EINVAL},
+		{"dotdot relTarget", srcDir, root, "..", unix.EINVAL},
+		{"nested dotdot relTarget", srcDir, root, "sub/../target-dir", unix.EINVAL},
+		{"nul in relTarget", srcDir, root, "sub\x00bad", unix.EINVAL},
+		{"missing relTarget", srcDir, root, "sub/absent", unix.ENOENT},
+		{"file intermediate in relTarget", srcDir, root, "file-mid/child", unix.ENOTDIR},
+		{"symlink intermediate in relTarget", srcDir, root, "link-mid/child", unix.ELOOP},
+		{"symlink dir leaf in relTarget", srcDir, root, "sub/link-leaf-dir", unix.ELOOP},
+		{"symlink file leaf in relTarget", srcFile, root, "sub/link-leaf-file", unix.ELOOP},
+		{"empty srcPath", "", root, "sub/target-dir", unix.EINVAL},
+		{"relative srcPath", "rel/src", root, "sub/target-dir", unix.EINVAL},
+		{"nul in srcPath", srcDir + "\x00bad", root, "sub/target-dir", unix.EINVAL},
+		{"dotdot in srcPath", srcDir + "/..", root, "sub/target-dir", unix.EINVAL},
+		{"missing srcPath", filepath.Join(base, "no-such-src"), root, "sub/target-dir", unix.ENOENT},
+		{"symlink leaf srcPath (dir)", linkToDir, root, "sub/target-dir", unix.ELOOP},
+		{"symlink leaf srcPath (file)", linkToFile, root, "sub/target-file", unix.ELOOP},
+		{"symlink intermediate srcPath", filepath.Join(srcParentLink, "child"), root, "sub/target-dir", unix.ELOOP},
+		{"dir src onto file target", srcDir, root, "sub/target-file", unix.EISDIR},
+		{"file src onto dir target", srcFile, root, "sub/target-dir", unix.ENOTDIR},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := BindMountNoFollowInRoot(tc.src, tc.root, tc.relTarget)
+			if !errors.Is(err, tc.wantErrno) {
+				t.Fatalf("BindMountNoFollowInRoot(%q, %q, %q) = %v, want %v", tc.src, tc.root, tc.relTarget, err, tc.wantErrno)
+			}
+			if !strings.HasPrefix(err.Error(), "bind ") {
+				t.Fatalf("error %q lacks 'bind ' prefix", err.Error())
+			}
+		})
+	}
+
+	if os.Geteuid() != 0 {
+		if err := BindMountNoFollowInRoot(srcDir, root, "sub/target-dir"); !errors.Is(err, unix.EPERM) {
+			t.Fatalf("unprivileged BindMountNoFollowInRoot = %v, want EPERM", err)
+		}
+	}
+
+	if afterFDs := openFDCount(t); afterFDs != beforeFDs {
+		t.Fatalf("descriptor leak across refusal cases: FDs before=%d after=%d", beforeFDs, afterFDs)
+	}
+}
+
+const pinnedMountHelperEnv = "NSLINUX_PINNED_MOUNT_HELPER"
+
+func TestPinnedMountNamespaceHelper(t *testing.T) {
+	if os.Getenv(pinnedMountHelperEnv) != "1" {
+		return
+	}
+	if err := PrivatizeMounts(); err != nil {
+		t.Fatalf("PrivatizeMounts: %v", err)
+	}
+
+	base := canonTempDir(t)
+	hostCanaryDir := filepath.Join(base, "host-canary-dir")
+	if err := os.Mkdir(hostCanaryDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostCanaryDir, "canary.txt"), []byte("host-canary-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostCanaryFile := filepath.Join(base, "host-canary-file")
+	if err := os.WriteFile(hostCanaryFile, []byte("host-canary-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	canaryDirMountBefore, err := MountID(hostCanaryDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canaryFileMountBefore, err := MountID(hostCanaryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Positive controls for BindMountNoFollowInRoot (including recursive submount,
+	// execute-only 0111 intermediate directory, file bind, and "/" self-bind).
+	root := filepath.Join(base, "root")
+	for _, d := range []string{
+		filepath.Join(root, "exec-only-mid", "dst-dir"),
+		filepath.Join(root, "etc"),
+		filepath.Join(base, "src-dir", "submount"),
+		filepath.Join(base, "self-dir"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(root, "exec-only-mid"), 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "exec-only-mid"), 0o755) })
+	if err := os.WriteFile(filepath.Join(root, "etc", "dst.conf"), nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	srcDir := filepath.Join(base, "src-dir")
+	if err := unix.Mount("tmpfs", filepath.Join(srcDir, "submount"), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=64k,mode=0755"); err != nil {
+		t.Fatalf("mount nested tmpfs: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(filepath.Join(srcDir, "submount"), unix.MNT_DETACH) })
+	if err := os.WriteFile(filepath.Join(srcDir, "submount", "nested.txt"), []byte("recursive-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(base, "src.conf")
+	if err := os.WriteFile(srcFile, []byte("file-bind-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeFDs := openFDCount(t)
+
+	if err := BindMountNoFollowInRoot(srcDir, root, "exec-only-mid/dst-dir"); err != nil {
+		t.Fatalf("BindMountNoFollowInRoot(dir through 0111 intermediate): %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(filepath.Join(root, "exec-only-mid", "dst-dir"), unix.MNT_DETACH) })
+	if got, err := os.ReadFile(filepath.Join(root, "exec-only-mid", "dst-dir", "submount", "nested.txt")); err != nil || string(got) != "recursive-ok" {
+		t.Fatalf("nested submount after BindMountNoFollowInRoot = %q, %v; want recursive-ok", got, err)
+	}
+	if err := BindMountNoFollowInRoot(srcFile, root, "etc/dst.conf"); err != nil {
+		t.Fatalf("BindMountNoFollowInRoot(file): %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(filepath.Join(root, "etc", "dst.conf"), unix.MNT_DETACH) })
+	if got, err := os.ReadFile(filepath.Join(root, "etc", "dst.conf")); err != nil || string(got) != "file-bind-ok" {
+		t.Fatalf("file after BindMountNoFollowInRoot = %q, %v; want file-bind-ok", got, err)
+	}
+	selfDir := filepath.Join(base, "self-dir")
+	if err := BindMountNoFollowInRoot(selfDir, "/", strings.TrimPrefix(selfDir, "/")); err != nil {
+		t.Fatalf("BindMountNoFollowInRoot(root=/ self-bind): %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Unmount(selfDir, unix.MNT_DETACH) })
+
+	// 2. Symlink-swap TOCTOU negative controls for BindMountNoFollowInRoot under CAP_SYS_ADMIN.
+	swapRoot := filepath.Join(base, "swap-root")
+	if err := os.MkdirAll(filepath.Join(swapRoot, "mid"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hostCanaryDir, filepath.Join(swapRoot, "mid", "swapped-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hostCanaryFile, filepath.Join(swapRoot, "mid", "swapped-file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, filepath.Join(swapRoot, "swapped-mid")); err != nil {
+		t.Fatal(err)
+	}
+	cleanDstDir := filepath.Join(swapRoot, "clean-dst-dir")
+	if err := os.Mkdir(cleanDstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cleanDstFile := filepath.Join(swapRoot, "clean-dst-file")
+	if err := os.WriteFile(cleanDstFile, []byte("untouched"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	srcLinkDir := filepath.Join(base, "src-link-dir")
+	if err := os.Symlink(hostCanaryDir, srcLinkDir); err != nil {
+		t.Fatal(err)
+	}
+	srcLinkFile := filepath.Join(base, "src-link-file")
+	if err := os.Symlink(hostCanaryFile, srcLinkFile); err != nil {
+		t.Fatal(err)
+	}
+	srcMidLink := filepath.Join(base, "src-mid-link")
+	if err := os.Symlink(base, srcMidLink); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		src       string
+		relTarget string
+	}{
+		{"target dir leaf swapped to host symlink", srcDir, "mid/swapped-dir"},
+		{"target file leaf swapped to host symlink", srcFile, "mid/swapped-file"},
+		{"target intermediate swapped to host symlink", srcDir, "swapped-mid/host-canary-dir"},
+		{"source dir leaf swapped to host symlink", srcLinkDir, "clean-dst-dir"},
+		{"source file leaf swapped to host symlink", srcLinkFile, "clean-dst-file"},
+		{"source intermediate swapped to host symlink", filepath.Join(srcMidLink, "host-canary-dir"), "clean-dst-dir"},
+	} {
+		if err := BindMountNoFollowInRoot(tc.src, swapRoot, tc.relTarget); !errors.Is(err, unix.ELOOP) {
+			t.Fatalf("%s: BindMountNoFollowInRoot = %v, want ELOOP", tc.name, err)
+		}
+	}
+
+	// Verify host canaries and clean targets were never mounted over or exposed.
+	if mntAfter, err := MountID(hostCanaryDir); err != nil || mntAfter != canaryDirMountBefore {
+		t.Fatalf("hostCanaryDir mount ID changed: before=%d after=%d err=%v", canaryDirMountBefore, mntAfter, err)
+	}
+	if mntAfter, err := MountID(hostCanaryFile); err != nil || mntAfter != canaryFileMountBefore {
+		t.Fatalf("hostCanaryFile mount ID changed: before=%d after=%d err=%v", canaryFileMountBefore, mntAfter, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(hostCanaryDir, "canary.txt")); err != nil || string(got) != "host-canary-dir" {
+		t.Fatalf("hostCanaryDir/canary.txt = %q, %v; want host-canary-dir", got, err)
+	}
+	if ents, err := os.ReadDir(cleanDstDir); err != nil || len(ents) != 0 {
+		t.Fatalf("cleanDstDir entries = %v, %v; want empty", ents, err)
+	}
+	if got, err := os.ReadFile(cleanDstFile); err != nil || string(got) != "untouched" {
+		t.Fatalf("cleanDstFile = %q, %v; want untouched", got, err)
+	}
+
+	// 3. Deterministic StageRoot / materializeExpanded post-inspect TOCTOU controls:
+	// inspectExpandedDir records entryBindDir / entryBindFile, then the entry inside
+	// root is swapped on disk before materializeExpanded runs.
+	for _, tc := range []struct {
+		name      string
+		swap      func(stageSrc string) error
+		check     func(staged string) error
+		wantErrno syscall.Errno
+	}{
+		{
+			name: "source dir swapped to symlink pointing to host dir",
+			swap: func(stageSrc string) error {
+				if err := os.RemoveAll(filepath.Join(stageSrc, "dir-entry")); err != nil {
+					return err
+				}
+				return os.Symlink(hostCanaryDir, filepath.Join(stageSrc, "dir-entry"))
+			},
+			check: func(staged string) error {
+				ents, err := os.ReadDir(filepath.Join(staged, "dir-entry"))
+				if err != nil {
+					return err
+				}
+				if len(ents) != 0 {
+					return fmt.Errorf("staged dir-entry leaked %d host entries", len(ents))
+				}
+				return nil
+			},
+			wantErrno: unix.ELOOP,
+		},
+		{
+			name: "source file swapped to symlink pointing to host file",
+			swap: func(stageSrc string) error {
+				if err := os.Remove(filepath.Join(stageSrc, "file-entry")); err != nil {
+					return err
+				}
+				return os.Symlink(hostCanaryFile, filepath.Join(stageSrc, "file-entry"))
+			},
+			check: func(staged string) error {
+				got, err := os.ReadFile(filepath.Join(staged, "file-entry"))
+				if err != nil {
+					return err
+				}
+				if len(got) != 0 {
+					return fmt.Errorf("staged file-entry leaked %q", got)
+				}
+				return nil
+			},
+			wantErrno: unix.ELOOP,
+		},
+		{
+			name: "source dir swapped to regular file",
+			swap: func(stageSrc string) error {
+				if err := os.RemoveAll(filepath.Join(stageSrc, "dir-entry")); err != nil {
+					return err
+				}
+				return os.WriteFile(filepath.Join(stageSrc, "dir-entry"), []byte("not-a-dir"), 0o644)
+			},
+			wantErrno: unix.ENOTDIR,
+		},
+		{
+			name: "source file swapped to directory",
+			swap: func(stageSrc string) error {
+				if err := os.Remove(filepath.Join(stageSrc, "file-entry")); err != nil {
+					return err
+				}
+				return os.Mkdir(filepath.Join(stageSrc, "file-entry"), 0o755)
+			},
+			wantErrno: unix.EISDIR,
+		},
+		{
+			name: "nested expanded subdir entry swapped to symlink",
+			swap: func(stageSrc string) error {
+				if err := os.RemoveAll(filepath.Join(stageSrc, "nested", "sub-dir")); err != nil {
+					return err
+				}
+				return os.Symlink(hostCanaryDir, filepath.Join(stageSrc, "nested", "sub-dir"))
+			},
+			wantErrno: unix.ELOOP,
+		},
+	} {
+		stageSrc := filepath.Join(base, strings.ReplaceAll(tc.name, " ", "_"))
+		for _, d := range []string{
+			filepath.Join(stageSrc, "dir-entry"),
+			filepath.Join(stageSrc, "nested", "sub-dir"),
+		} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(stageSrc, "file-entry"), []byte("orig"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		trieRoot, err := buildStageTrie([]StageTarget{{Rel: "nested/synth/target", Dir: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcRootFD, err := openPinnedDirRDONLY(stageSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		openFDs := []int{srcRootFD}
+		plan, err := inspectExpandedDir(srcRootFD, "", trieRoot, &openFDs)
+		if err != nil {
+			for _, fd := range openFDs {
+				_ = unix.Close(fd)
+			}
+			t.Fatal(err)
+		}
+		if err := tc.swap(stageSrc); err != nil {
+			for _, fd := range openFDs {
+				_ = unix.Close(fd)
+			}
+			t.Fatal(err)
+		}
+		staged := filepath.Join(base, "staged_"+strings.ReplaceAll(tc.name, " ", "_"))
+		if err := os.Mkdir(staged, 0o755); err != nil {
+			for _, fd := range openFDs {
+				_ = unix.Close(fd)
+			}
+			t.Fatal(err)
+		}
+		if err := unix.Mount("tmpfs", staged, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=1m,mode=0755"); err != nil {
+			for _, fd := range openFDs {
+				_ = unix.Close(fd)
+			}
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Unmount(staged, unix.MNT_DETACH) })
+		dstRootFD, err := openPinnedDirRDONLY(staged)
+		if err != nil {
+			for _, fd := range openFDs {
+				_ = unix.Close(fd)
+			}
+			t.Fatal(err)
+		}
+		merr := materializeExpanded(plan, dstRootFD)
+		_ = unix.Close(dstRootFD)
+		for _, fd := range openFDs {
+			_ = unix.Close(fd)
+		}
+		if !errors.Is(merr, tc.wantErrno) {
+			t.Fatalf("%s: materializeExpanded = %v, want %v", tc.name, merr, tc.wantErrno)
+		}
+		if tc.check != nil {
+			if err := tc.check(staged); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+		}
+	}
+
+	if afterFDs := openFDCount(t); afterFDs != beforeFDs {
+		t.Fatalf("descriptor leak in namespace mount checks: FDs before=%d after=%d", beforeFDs, afterFDs)
+	}
+}
+
+func TestPinnedMountSymlinkSwapIsolation(t *testing.T) {
+	childArgs := []string{"-test.run=^TestPinnedMountNamespaceHelper$"}
+	for _, a := range os.Args[1:] {
+		if strings.HasPrefix(a, "-test.gocoverdir=") {
+			childArgs = append(childArgs, a)
+		}
+	}
+	cmd := exec.Command(os.Args[0], childArgs...)
+	cmd.Env = append(os.Environ(), pinnedMountHelperEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EINVAL) {
+			testdemand.Live(t, "SANDBOX_TEST_REQUIRE_USERNS", fmt.Sprintf("user namespaces unavailable: %v (%s)", err, out))
+			return
+		}
+		t.Fatalf("pinned mount namespace helper failed: %v\n%s", err, out)
+	}
+}
+
+const stageRootHelperEnv = "NSLINUX_STAGEROOT_HELPER"
+
+func TestStageRootNamespaceHelper(t *testing.T) {
+	mode := os.Getenv(stageRootHelperEnv)
+	if mode == "" {
+		return
+	}
+	root := os.Getenv("NSLINUX_STAGEROOT_DIR")
+	roSrc := os.Getenv("NSLINUX_STAGEROOT_RO_DIR")
+	rwSrc := os.Getenv("NSLINUX_STAGEROOT_RW_DIR")
+	roFile := os.Getenv("NSLINUX_STAGEROOT_RO_FILE")
+	rwNested := os.Getenv("NSLINUX_STAGEROOT_RW_NESTED")
+	tmpScratch := os.Getenv("NSLINUX_STAGEROOT_TMP")
+	coverDir := os.Getenv("NSLINUX_STAGEROOT_COVERDIR")
+
+	if err := PrivatizeMounts(); err != nil {
+		t.Fatalf("PrivatizeMounts: %v", err)
+	}
+	if mode == "premounted" {
+		if err := BindMountNoFollowInRoot(root, "/", strings.TrimPrefix(root, "/")); err != nil {
+			t.Fatalf("premount self-bind: %v", err)
+		}
+	}
+	targets := []StageTarget{
+		{Rel: "ro_src", Dir: true},
+		{Rel: "scratch", Dir: true},
+		{Rel: "work/deep/rw", Dir: true},
+		{Rel: "work/deep/ro.txt", Dir: false},
+		{Rel: "etc/sub/work", Dir: true},
+	}
+	if coverDir != "" {
+		targets = append(targets, StageTarget{Rel: strings.TrimPrefix(coverDir, "/"), Dir: true})
+	}
+	if err := StageRoot(root, targets); err != nil {
+		t.Fatalf("StageRoot: %v", err)
+	}
+
+	binds := []struct {
+		src, rel string
+	}{
+		{roSrc, "ro_src"},
+		{tmpScratch, "scratch"},
+		{rwSrc, "work/deep/rw"},
+		{roFile, "work/deep/ro.txt"},
+		{rwNested, "etc/sub/work"},
+	}
+	if coverDir != "" {
+		binds = append(binds, struct{ src, rel string }{coverDir, strings.TrimPrefix(coverDir, "/")})
+	}
+	for _, b := range binds {
+		if err := BindMountNoFollowInRoot(b.src, root, b.rel); err != nil {
+			t.Fatalf("BindMountNoFollowInRoot(%s -> %s/%s): %v", b.src, root, b.rel, err)
+		}
+	}
+	if err := MountSubstrate(root); err != nil {
+		t.Fatalf("MountSubstrate: %v", err)
+	}
+	if err := PivotRoot(root); err != nil {
+		t.Fatalf("PivotRoot: %v", err)
+	}
+	writable := []string{"/scratch", "/work/deep/rw", "/etc/sub/work"}
+	if coverDir != "" {
+		writable = append(writable, coverDir)
+	}
+	readOnly := []string{"/ro_src", "/work/deep/ro.txt"}
+	if err := RemountHostReadOnly(writable, readOnly, "/proc/self/mountinfo"); err != nil {
+		t.Fatalf("RemountHostReadOnly: %v", err)
+	}
+
+	for _, roPath := range []string{"/", "/work", "/work/deep", "/etc/sub", "/ro_src", "/work/deep/ro.txt"} {
+		var sfs unix.Statfs_t
+		if err := unix.Statfs(roPath, &sfs); err != nil {
+			t.Fatalf("Statfs(%s): %v", roPath, err)
+		}
+		if sfs.Flags&unix.ST_RDONLY == 0 || sfs.Flags&unix.ST_NODEV == 0 {
+			t.Fatalf("Statfs(%s) flags = %#x, want ST_RDONLY|ST_NODEV", roPath, sfs.Flags)
+		}
+	}
+	for _, probe := range []string{"/root-probe", "/work/probe", "/work/deep/probe", "/etc/sub/probe", "/ro_src/probe"} {
+		if err := os.WriteFile(probe, []byte("x"), 0o644); !errors.Is(err, unix.EROFS) {
+			t.Fatalf("WriteFile(%s) = %v, want EROFS", probe, err)
+		}
+	}
+	if err := os.WriteFile("/work/deep/rw/ok", []byte("rw1"), 0o644); err != nil {
+		t.Fatalf("write /work/deep/rw/ok: %v", err)
+	}
+	if err := os.WriteFile("/etc/sub/work/ok", []byte("rw2"), 0o644); err != nil {
+		t.Fatalf("write /etc/sub/work/ok: %v", err)
+	}
+	if got, err := os.ReadFile("/etc/sub/keep.txt"); err != nil || string(got) != "keep" {
+		t.Fatalf("ReadFile(/etc/sub/keep.txt) = %q, %v; want keep", got, err)
+	}
+	if got, err := os.ReadFile("/work/deep/ro.txt"); err != nil || string(got) != "ro-file" {
+		t.Fatalf("ReadFile(/work/deep/ro.txt) = %q, %v; want ro-file", got, err)
+	}
+	wantLongTarget := "/" + strings.Repeat("long-segment-", 20) + "leaf"
+	if got, err := os.Readlink("/long-link"); err != nil || got != wantLongTarget {
+		t.Fatalf("Readlink(/long-link) = %q, %v; want %q", got, err, wantLongTarget)
+	}
+	if got, err := os.Readlink("/etc/sub/dangling"); err != nil || got != "/missing/target" {
+		t.Fatalf("Readlink(/etc/sub/dangling) = %q, %v; want /missing/target", got, err)
+	}
+}
+
+func TestStageRootRecursiveAndReadOnlyRemount(t *testing.T) {
+	for _, mode := range []string{"plain", "premounted"} {
+		t.Run(mode, func(t *testing.T) {
+			root := canonTempDir(t)
+			for _, d := range []string{
+				filepath.Join(root, "proc"),
+				filepath.Join(root, "dev"),
+				filepath.Join(root, "etc", "sub", "child"),
+			} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(root, "top.txt"), []byte("top"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "etc", "sub", "keep.txt"), []byte("keep"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "etc", "sub", "child", "item"), []byte("item"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+			longTarget := "/" + strings.Repeat("long-segment-", 20) + "leaf"
+			if err := os.Symlink(longTarget, filepath.Join(root, "long-link")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/missing/target", filepath.Join(root, "etc", "sub", "dangling")); err != nil {
+				t.Fatal(err)
+			}
+
+			// Lock root and its subdirectories 0555 read-only on disk before staging.
+			var dirs []string
+			if err := filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+				if err != nil {
+					return err
+				}
+				if fi.IsDir() {
+					dirs = append(dirs, p)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for i := len(dirs) - 1; i >= 0; i-- {
+				if err := os.Chmod(dirs[i], 0o555); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() {
+				for _, d := range dirs {
+					_ = os.Chmod(d, 0o755)
+				}
+			})
+
+			snapDir := func() string {
+				var b strings.Builder
+				if err := filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+					if err != nil {
+						return err
+					}
+					rel, _ := filepath.Rel(root, p)
+					fmt.Fprintf(&b, "%s %v %d %d\n", rel, fi.Mode(), fi.Size(), fi.ModTime().UnixNano())
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return b.String()
+			}
+			before := snapDir()
+
+			roSrc := canonTempDir(t)
+			if err := os.WriteFile(filepath.Join(roSrc, "src.txt"), []byte("ro"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			rwSrc := canonTempDir(t)
+			rwNested := canonTempDir(t)
+			roFile := filepath.Join(canonTempDir(t), "ro.txt")
+			if err := os.WriteFile(roFile, []byte("ro-file"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			tmpScratch := canonTempDir(t)
+			coverDir := os.Getenv("GOCOVERDIR")
+			var childArgs []string
+			childArgs = append(childArgs, "-test.run=^TestStageRootNamespaceHelper$")
+			hasCoverFlag := false
+			for _, a := range os.Args[1:] {
+				if v, ok := strings.CutPrefix(a, "-test.gocoverdir="); ok && v != "" {
+					coverDir = v
+					hasCoverFlag = true
+				}
+			}
+			if coverDir != "" {
+				resolvedCoverDir, err := filepath.EvalSymlinks(coverDir)
+				if err != nil {
+					t.Fatalf("EvalSymlinks(coverDir %q): %v", coverDir, err)
+				}
+				coverDir = resolvedCoverDir
+				if hasCoverFlag {
+					childArgs = append(childArgs, "-test.gocoverdir="+coverDir)
+				}
+			}
+
+			cmd := exec.Command(os.Args[0], childArgs...)
+			cmd.Env = append(os.Environ(),
+				stageRootHelperEnv+"="+mode,
+				"NSLINUX_STAGEROOT_DIR="+root,
+				"NSLINUX_STAGEROOT_RO_DIR="+roSrc,
+				"NSLINUX_STAGEROOT_RW_DIR="+rwSrc,
+				"NSLINUX_STAGEROOT_RO_FILE="+roFile,
+				"NSLINUX_STAGEROOT_RW_NESTED="+rwNested,
+				"NSLINUX_STAGEROOT_TMP="+tmpScratch,
+				"NSLINUX_STAGEROOT_COVERDIR="+coverDir,
+			)
+			if coverDir != "" {
+				cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverDir)
+			}
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID,
+				UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+				GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EINVAL) {
+					testdemand.Live(t, "SANDBOX_TEST_REQUIRE_USERNS", fmt.Sprintf("user namespaces unavailable: %v (%s)", err, out))
+					return
+				}
+				t.Fatalf("StageRoot helper failed: %v\n%s", err, out)
+			}
+
+			if after := snapDir(); after != before {
+				t.Fatalf("StageRoot mutated 0555 root on disk:\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+			if got, err := os.ReadFile(filepath.Join(rwSrc, "ok")); err != nil || string(got) != "rw1" {
+				t.Fatalf("host rwSrc/ok = %q, %v; want rw1", got, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(rwNested, "ok")); err != nil || string(got) != "rw2" {
+				t.Fatalf("host rwNested/ok = %q, %v; want rw2", got, err)
+			}
+		})
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,80 +33,469 @@ func LinuxDevices() [5]string {
 	return [...]string{"null", "zero", "full", "random", "urandom"}
 }
 
+// StageTarget names one missing mountpoint stub for StageRoot to
+// synthesize inside the staged tmpfs view of root: a clean relative
+// forward-slash path beneath root (never "proc", "dev", or beneath
+// either) and whether the stub is a directory (0o755) or an empty file
+// (0o444).
+type StageTarget struct {
+	Rel string `json:"rel"`
+	Dir bool   `json:"dir,omitempty"`
+}
+
+type stageNode struct {
+	isTarget  bool
+	targetDir bool
+	children  map[string]*stageNode
+}
+
+type diskEntryKind uint8
+
+const (
+	entryBindFile diskEntryKind = iota
+	entryBindDir
+	entrySymlink
+)
+
+type diskEntry struct {
+	name       string
+	kind       diskEntryKind
+	linkTarget string
+}
+
+type expandedDir struct {
+	rel          string
+	srcFD        int
+	diskEntries  []diskEntry
+	expandedSubs []*expandedDir
+	synthetic    map[string]*stageNode
+}
+
 // StageRoot overmounts root with a private in-memory tmpfs carrying
-// binds of root's original top-level entries (recreating symlinks
-// verbatim and skipping any pre-existing proc/dev entries), plus fresh
-// /proc and /dev mountpoint directories, for subsequent read-only
-// namespace remount via RemountHostReadOnly after PivotRoot, without
-// writing a single byte to root on disk. Kernel preconditions:
-// CAP_SYS_ADMIN in the owning user namespace, private mount
-// propagation, and root is a canonical directory whose /proc and /dev
-// (if present) are real directories.
-func StageRoot(root string) error {
-	srcFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+// binds of root's original entries (recursively expanding only
+// existing ancestor directories of targets via O_NOFOLLOW directory
+// descriptors, recreating symlinks verbatim, and skipping any
+// pre-existing top-level proc/dev entries), synthesized skeleton
+// ancestor directories and missing target mountpoint stubs for targets,
+// plus fresh /proc and /dev mountpoint directories, for subsequent
+// read-only namespace remount via RemountHostReadOnly after PivotRoot,
+// without writing a single byte to root on disk. Fails closed if any
+// path in targets or any synthetic intermediate directory exists or
+// races into existence on disk. Kernel preconditions: CAP_SYS_ADMIN in
+// the owning user namespace, private mount propagation, and root is a
+// canonical directory whose /proc and /dev (if present) are real
+// directories.
+func StageRoot(root string, targets []StageTarget) error {
+	trieRoot, err := buildStageTrie(targets)
+	if err != nil {
+		return err
+	}
+	srcRootFD, err := openPinnedDirRDONLY(root)
 	if err != nil {
 		return fmt.Errorf("stage root: open %s: %w", root, err)
 	}
-	defer unix.Close(srcFD)
+	openFDs := []int{srcRootFD}
+	defer func() {
+		for _, fd := range openFDs {
+			_ = unix.Close(fd)
+		}
+	}()
 
-	fdPath := fmt.Sprintf("/proc/self/fd/%d", srcFD)
-	entries, err := os.ReadDir(fdPath)
+	plan, err := inspectExpandedDir(srcRootFD, "", trieRoot, &openFDs)
 	if err != nil {
-		return fmt.Errorf("stage root: readdir %s: %w", root, err)
+		return err
 	}
 
-	if err := unix.Mount("tmpfs", root, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=4m,mode=0755"); err != nil {
+	if err := unix.Mount("tmpfs", fmt.Sprintf("/proc/self/fd/%d", srcRootFD), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "size=4m,mode=0755"); err != nil {
 		return fmt.Errorf("stage root: tmpfs %s: %w", root, err)
 	}
-
-	for _, ent := range entries {
-		name := ent.Name()
-		if name == "proc" || name == "dev" {
-			continue
-		}
-		src := fdPath + "/" + name
-		dst := filepath.Join(root, name)
-		fi, err := os.Lstat(src)
-		if err != nil {
-			return fmt.Errorf("stage root: lstat %s: %w", name, err)
-		}
-		mode := fi.Mode()
-		switch {
-		case mode&os.ModeSymlink != 0:
-			target, err := os.Readlink(src)
-			if err != nil {
-				return fmt.Errorf("stage root: readlink %s: %w", name, err)
-			}
-			if err := os.Symlink(target, dst); err != nil {
-				return fmt.Errorf("stage root: symlink %s: %w", name, err)
-			}
-		case mode.IsDir():
-			if err := os.Mkdir(dst, 0o755); err != nil {
-				return fmt.Errorf("stage root: mkdir %s: %w", name, err)
-			}
-			if err := BindMount(src, dst); err != nil {
-				return fmt.Errorf("stage root: %w", err)
-			}
-		default:
-			f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o444)
-			if err != nil {
-				return fmt.Errorf("stage root: create %s: %w", name, err)
-			}
-			if err := f.Close(); err != nil {
-				return fmt.Errorf("stage root: close %s: %w", name, err)
-			}
-			if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
-				return fmt.Errorf("stage root: bind %s: %w", name, err)
-			}
-		}
+	dstRootFD, err := openPinnedDirRDONLY(root)
+	if err != nil {
+		return fmt.Errorf("stage root: open staged %s: %w", root, err)
 	}
-	if err := os.Mkdir(filepath.Join(root, "proc"), 0o555); err != nil {
+	defer unix.Close(dstRootFD)
+
+	if err := materializeExpanded(plan, dstRootFD); err != nil {
+		return err
+	}
+	if err := unix.Mkdirat(dstRootFD, "proc", 0o555); err != nil {
 		return fmt.Errorf("stage root: mkdir proc: %w", err)
 	}
-	if err := os.Mkdir(filepath.Join(root, "dev"), 0o755); err != nil {
+	if err := unix.Mkdirat(dstRootFD, "dev", 0o755); err != nil {
 		return fmt.Errorf("stage root: mkdir dev: %w", err)
 	}
 	return nil
+}
+
+func buildStageTrie(targets []StageTarget) (*stageNode, error) {
+	root := &stageNode{}
+	for _, tgt := range targets {
+		if tgt.Rel == "" || strings.ContainsRune(tgt.Rel, 0) || strings.HasPrefix(tgt.Rel, "/") {
+			return nil, fmt.Errorf("stage root: invalid target %q", tgt.Rel)
+		}
+		segs := strings.Split(tgt.Rel, "/")
+		if segs[0] == "proc" || segs[0] == "dev" {
+			return nil, fmt.Errorf("stage root: target %q overlaps substrate /%s", tgt.Rel, segs[0])
+		}
+		cur := root
+		for i, seg := range segs {
+			if seg == "" || seg == "." || seg == ".." {
+				return nil, fmt.Errorf("stage root: unclean target %q", tgt.Rel)
+			}
+			if len(seg) > 255 {
+				return nil, fmt.Errorf("stage root: target %q: %w", tgt.Rel, unix.ENAMETOOLONG)
+			}
+			if cur.isTarget {
+				return nil, fmt.Errorf("stage root: overlapping target %q", tgt.Rel)
+			}
+			if cur.children == nil {
+				cur.children = make(map[string]*stageNode)
+			}
+			child, exists := cur.children[seg]
+			if i == len(segs)-1 {
+				if exists {
+					return nil, fmt.Errorf("stage root: overlapping target %q", tgt.Rel)
+				}
+				cur.children[seg] = &stageNode{isTarget: true, targetDir: tgt.Dir}
+				continue
+			}
+			if !exists {
+				child = &stageNode{}
+				cur.children[seg] = child
+			}
+			cur = child
+		}
+	}
+	return root, nil
+}
+
+func joinRel(dir, name string) string {
+	if dir == "" {
+		return name
+	}
+	return dir + "/" + name
+}
+
+func sortedNodeKeys(m map[string]*stageNode) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func inspectExpandedDir(srcFD int, rel string, node *stageNode, openFDs *[]int) (*expandedDir, error) {
+	ed := &expandedDir{rel: rel, srcFD: srcFD}
+	var expandedSet map[string]bool
+	if len(node.children) > 0 {
+		ed.synthetic = make(map[string]*stageNode)
+		expandedSet = make(map[string]bool)
+		for _, childName := range sortedNodeKeys(node.children) {
+			childNode := node.children[childName]
+			childRel := joinRel(rel, childName)
+			if childNode.isTarget {
+				ed.synthetic[childName] = childNode
+				continue
+			}
+			childFD, err := unix.Openat(srcFD, childName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			switch {
+			case err == nil:
+				*openFDs = append(*openFDs, childFD)
+				expandedSet[childName] = true
+				subPlan, err := inspectExpandedDir(childFD, childRel, childNode, openFDs)
+				if err != nil {
+					return nil, err
+				}
+				ed.expandedSubs = append(ed.expandedSubs, subPlan)
+			case errors.Is(err, unix.ENOENT):
+				ed.synthetic[childName] = childNode
+			default:
+				return nil, fmt.Errorf("stage root: open %s: %w", childRel, err)
+			}
+		}
+	}
+
+	names, err := readDirNames(srcFD, rel)
+	if err != nil {
+		return nil, fmt.Errorf("stage root: readdir %s: %w", rel, err)
+	}
+	for _, entName := range names {
+		if rel == "" && (entName == "proc" || entName == "dev") {
+			continue
+		}
+		entRel := joinRel(rel, entName)
+		if _, isSynth := ed.synthetic[entName]; isSynth {
+			return nil, fmt.Errorf("stage root: %s exists on disk", entRel)
+		}
+		if expandedSet[entName] {
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Fstatat(srcFD, entName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return nil, fmt.Errorf("stage root: lstat %s: %w", entRel, err)
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFLNK:
+			lt, err := readlinkAt(srcFD, entName)
+			if err != nil {
+				return nil, fmt.Errorf("stage root: readlink %s: %w", entRel, err)
+			}
+			ed.diskEntries = append(ed.diskEntries, diskEntry{name: entName, kind: entrySymlink, linkTarget: lt})
+		case unix.S_IFDIR:
+			ed.diskEntries = append(ed.diskEntries, diskEntry{name: entName, kind: entryBindDir})
+		default:
+			ed.diskEntries = append(ed.diskEntries, diskEntry{name: entName, kind: entryBindFile})
+		}
+	}
+
+	for _, synthName := range sortedNodeKeys(ed.synthetic) {
+		var st unix.Stat_t
+		err := unix.Fstatat(srcFD, synthName, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			return nil, fmt.Errorf("stage root: %s raced into existence", joinRel(rel, synthName))
+		}
+		if !errors.Is(err, unix.ENOENT) {
+			return nil, fmt.Errorf("stage root: stat %s: %w", joinRel(rel, synthName), err)
+		}
+	}
+	return ed, nil
+}
+
+func readDirNames(dirFD int, rel string) ([]string, error) {
+	dupFD, err := unix.FcntlInt(uintptr(dirFD), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(dupFD), rel)
+	ents, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(ents))
+	for i, ent := range ents {
+		names[i] = ent.Name()
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+func readlinkAt(dirFD int, name string) (string, error) {
+	for size := 128; ; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(dirFD, name, buf)
+		if err != nil {
+			return "", err
+		}
+		if n < len(buf) {
+			return string(buf[:n]), nil
+		}
+	}
+}
+
+func createEmptyFileAt(dirFD int, name string, mode uint32) error {
+	fd, err := unix.Openat(dirFD, name, unix.O_CREAT|unix.O_WRONLY|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
+}
+
+func openNoFollowAt(dirFD int, name string) (fd int, isDir bool, err error) {
+	fd, err = unix.Openat(dirFD, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, false, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, false, err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		_ = unix.Close(fd)
+		return -1, false, unix.ELOOP
+	}
+	return fd, st.Mode&unix.S_IFMT == unix.S_IFDIR, nil
+}
+
+func openPinnedAt(dirFD int, name string, wantDir bool) (int, error) {
+	fd, isDir, err := openNoFollowAt(dirFD, name)
+	if err != nil {
+		return -1, err
+	}
+	if isDir != wantDir {
+		_ = unix.Close(fd)
+		if wantDir {
+			return -1, unix.ENOTDIR
+		}
+		return -1, unix.EISDIR
+	}
+	return fd, nil
+}
+
+func validRelSegments(rel string) ([]string, bool) {
+	if rel == "" || strings.ContainsRune(rel, 0) || strings.HasPrefix(rel, "/") {
+		return nil, false
+	}
+	segs := strings.Split(rel, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, false
+		}
+	}
+	return segs, true
+}
+
+func openPinnedRel(baseFD int, rel string) (fd int, isDir bool, err error) {
+	segs, ok := validRelSegments(rel)
+	if !ok {
+		return -1, false, unix.EINVAL
+	}
+	curFD := baseFD
+	for i, seg := range segs {
+		nextFD, nextIsDir, err := openNoFollowAt(curFD, seg)
+		if curFD != baseFD {
+			_ = unix.Close(curFD)
+		}
+		if err != nil {
+			return -1, false, err
+		}
+		if i < len(segs)-1 && !nextIsDir {
+			_ = unix.Close(nextFD)
+			return -1, false, unix.ENOTDIR
+		}
+		curFD = nextFD
+		isDir = nextIsDir
+	}
+	return curFD, isDir, nil
+}
+
+func openPinnedAbs(absPath string) (fd int, isDir bool, err error) {
+	if absPath == "" || !strings.HasPrefix(absPath, "/") || strings.ContainsRune(absPath, 0) {
+		return -1, false, unix.EINVAL
+	}
+	slashFD, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, false, err
+	}
+	if absPath == "/" {
+		return slashFD, true, nil
+	}
+	defer unix.Close(slashFD)
+	return openPinnedRel(slashFD, strings.TrimPrefix(absPath, "/"))
+}
+
+func openPinnedDirRDONLY(absPath string) (int, error) {
+	pfd, isDir, err := openPinnedAbs(absPath)
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(pfd)
+	if !isDir {
+		return -1, unix.ENOTDIR
+	}
+	return unix.Open(fmt.Sprintf("/proc/self/fd/%d", pfd), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+}
+
+func bindPinnedFDs(srcFD, dstFD int, recursive bool) error {
+	var flags uintptr = unix.MS_BIND
+	if recursive {
+		flags |= unix.MS_REC
+	}
+	src := fmt.Sprintf("/proc/self/fd/%d", srcFD)
+	dst := fmt.Sprintf("/proc/self/fd/%d", dstFD)
+	return unix.Mount(src, dst, "", flags, "")
+}
+
+func bindPinnedAt(srcDirFD int, srcName string, dstDirFD int, dstName string, wantDir bool) error {
+	srcFD, err := openPinnedAt(srcDirFD, srcName, wantDir)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(srcFD)
+	dstFD, err := openPinnedAt(dstDirFD, dstName, wantDir)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dstFD)
+	return bindPinnedFDs(srcFD, dstFD, wantDir)
+}
+
+func materializeExpanded(ed *expandedDir, dstDirFD int) error {
+	for _, de := range ed.diskEntries {
+		entRel := joinRel(ed.rel, de.name)
+		switch de.kind {
+		case entrySymlink:
+			if err := unix.Symlinkat(de.linkTarget, dstDirFD, de.name); err != nil {
+				return fmt.Errorf("stage root: symlink %s: %w", entRel, err)
+			}
+		case entryBindDir:
+			if err := unix.Mkdirat(dstDirFD, de.name, 0o755); err != nil {
+				return fmt.Errorf("stage root: mkdir %s: %w", entRel, err)
+			}
+			if err := bindPinnedAt(ed.srcFD, de.name, dstDirFD, de.name, true); err != nil {
+				return fmt.Errorf("stage root: bind %s: %w", entRel, err)
+			}
+		case entryBindFile:
+			if err := createEmptyFileAt(dstDirFD, de.name, 0o444); err != nil {
+				return fmt.Errorf("stage root: create %s: %w", entRel, err)
+			}
+			if err := bindPinnedAt(ed.srcFD, de.name, dstDirFD, de.name, false); err != nil {
+				return fmt.Errorf("stage root: bind %s: %w", entRel, err)
+			}
+		}
+	}
+	for _, sub := range ed.expandedSubs {
+		subName := path.Base(sub.rel)
+		if err := unix.Mkdirat(dstDirFD, subName, 0o755); err != nil {
+			return fmt.Errorf("stage root: mkdir %s: %w", sub.rel, err)
+		}
+		subDstFD, err := unix.Openat(dstDirFD, subName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("stage root: open staged %s: %w", sub.rel, err)
+		}
+		err = materializeExpanded(sub, subDstFD)
+		_ = unix.Close(subDstFD)
+		if err != nil {
+			return err
+		}
+	}
+	for _, synthName := range sortedNodeKeys(ed.synthetic) {
+		if err := materializeSynthetic(dstDirFD, synthName, joinRel(ed.rel, synthName), ed.synthetic[synthName]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func materializeSynthetic(dstDirFD int, name, rel string, node *stageNode) error {
+	if node.isTarget {
+		if node.targetDir {
+			if err := unix.Mkdirat(dstDirFD, name, 0o755); err != nil {
+				return fmt.Errorf("stage root: mkdir target %s: %w", rel, err)
+			}
+			return nil
+		}
+		if err := createEmptyFileAt(dstDirFD, name, 0o444); err != nil {
+			return fmt.Errorf("stage root: create target %s: %w", rel, err)
+		}
+		return nil
+	}
+	if err := unix.Mkdirat(dstDirFD, name, 0o755); err != nil {
+		return fmt.Errorf("stage root: mkdir synthetic %s: %w", rel, err)
+	}
+	subDstFD, err := unix.Openat(dstDirFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("stage root: open synthetic %s: %w", rel, err)
+	}
+	for _, childName := range sortedNodeKeys(node.children) {
+		if err := materializeSynthetic(subDstFD, childName, joinRel(rel, childName), node.children[childName]); err != nil {
+			_ = unix.Close(subDstFD)
+			return err
+		}
+	}
+	return unix.Close(subDstFD)
 }
 
 // MountSubstrate mounts the Linux execution substrate inside root:
@@ -203,13 +594,47 @@ func OpenDetachedWrite(path string) (*os.File, error) {
 	return f, nil
 }
 
-// BindMount recursively bind-mounts source onto target. Kernel
-// preconditions: CAP_SYS_ADMIN in the mount namespace's owning user
-// namespace; target must exist (a directory for a directory source, a
-// file for a file source).
-func BindMount(source, target string) error {
-	if err := unix.Mount(source, target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
-		return fmt.Errorf("bind %s -> %s: %w", source, target, err)
+// BindMountNoFollowInRoot bind-mounts canonical srcPath onto relTarget
+// beneath canonical root without following symlinks at any path
+// component of srcPath, root, or relTarget, pinning both endpoints as
+// verified O_PATH descriptors before invoking mount(2) through
+// /proc/self/fd. Directories are bound recursively (MS_BIND|MS_REC) and
+// non-directories non-recursively (MS_BIND); a directory/non-directory
+// mismatch between source and target fails closed with EISDIR or
+// ENOTDIR. Kernel preconditions: CAP_SYS_ADMIN in the mount namespace's
+// owning user namespace and host /proc visible at /proc.
+func BindMountNoFollowInRoot(srcPath, root, relTarget string) error {
+	targetDesc := strings.TrimRight(root, "/") + "/" + relTarget
+	rootFD, rootIsDir, err := openPinnedAbs(root)
+	if err != nil {
+		return fmt.Errorf("bind %s -> %s: %w", srcPath, targetDesc, err)
+	}
+	if !rootIsDir {
+		_ = unix.Close(rootFD)
+		return fmt.Errorf("bind %s -> %s: %w", srcPath, targetDesc, unix.ENOTDIR)
+	}
+	dstFD, dstIsDir, err := openPinnedRel(rootFD, relTarget)
+	_ = unix.Close(rootFD)
+	if err != nil {
+		return fmt.Errorf("bind %s -> %s: %w", srcPath, targetDesc, err)
+	}
+	defer unix.Close(dstFD)
+
+	srcFD, srcIsDir, err := openPinnedAbs(srcPath)
+	if err != nil {
+		return fmt.Errorf("bind %s -> %s: %w", srcPath, targetDesc, err)
+	}
+	defer unix.Close(srcFD)
+
+	if srcIsDir != dstIsDir {
+		mismatch := unix.EISDIR
+		if dstIsDir {
+			mismatch = unix.ENOTDIR
+		}
+		return fmt.Errorf("bind %s -> %s: %w", srcPath, targetDesc, mismatch)
+	}
+	if err := bindPinnedFDs(srcFD, dstFD, srcIsDir); err != nil {
+		return fmt.Errorf("bind %s -> %s: %w", srcPath, targetDesc, err)
 	}
 	return nil
 }

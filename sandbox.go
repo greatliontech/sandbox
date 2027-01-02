@@ -99,22 +99,39 @@ func (a Access) String() string {
 	}
 }
 
-// PathGrant exposes a host path inside the sandbox, at the same
-// absolute path, at the given access level. A read-only grant is
-// read-only throughout, submounts included, and needs a row that can
-// enforce read-only access (the Minimal row refuses one with
-// ErrUndeliverable). On Linux and macOS, under a stated Root the
+// PathGrant exposes a host path inside the sandbox at the given access
+// level — by default at the same absolute path, or at Target when
+// stated under a Root on a row that presents Root at "/". A read-only
+// grant is read-only throughout, submounts included, and needs a row
+// that can enforce read-only access (the Minimal row refuses one with
+// ErrUndeliverable).
+//
+// When Target is empty, on Linux and macOS under a stated Root the
 // path must already exist in the tree as the same kind of entry
 // (directory or file), reached through no symlink at any component —
-// the tree is the caller's to shape, and a grant with nowhere to land
-// is an undeliverable intent (ErrUndeliverable), never a silent
-// omission. On Windows, grants land at their host paths with no entry
-// required in the tree. Grants may not overlap one another or
-// RuntimeDir: two intents over one path have no single delivery. A
-// file granted under a Root has one name on the host: a second name
-// could be the tree's own file (a hard link), which no path can see.
+// a grant with nowhere to land is an undeliverable intent
+// (ErrUndeliverable), never a silent omission; on Windows, grants land
+// at their host paths with no entry required in the tree.
+//
+// When Target is non-empty, it must be a clean forward-slash
+// tree-absolute path other than "/" (and never overlapping the
+// platform's execution substrate such as /proc or /dev on Linux),
+// requires a non-empty Spec.Root, and requires a row with mount
+// namespaces presenting Root at "/" (Linux Strong; every non-pivoted
+// row refuses a targeted grant with ErrUndeliverable). Any component
+// of Target already present in Root must be a non-symlink directory
+// (and if the leaf exists in Root, the same kind of entry as Path);
+// missing intermediate directories and the missing mountpoint stub are
+// synthesized in memory without writing to Root on disk.
+//
+// Grants may not overlap one another or RuntimeDir (on the host or at
+// their targets in the tree): two intents over one entry have no single
+// delivery. A file granted under a Root has one name on the host: a
+// second name could be the tree's own file (a hard link), which no
+// path can see.
 type PathGrant struct {
 	Path   string
+	Target string
 	Access Access
 }
 
@@ -207,7 +224,10 @@ func (a Accounting) String() string {
 // Spec describes a sandbox to create.
 type Spec struct {
 	// Exec is the absolute path of the binary to run inside the sandbox
-	// — under a Root, a tree-absolute path resolved inside the tree.
+	// — under a Root, a tree-absolute path resolved inside the world
+	// (across Root and any PathGrants placed into it on rows presenting
+	// Root at "/", or inside Root on rows presenting Root at its host
+	// path).
 	Exec string
 	Args []string
 	// Env is the process environment. A nil slice inherits the host's
@@ -217,7 +237,11 @@ type Spec struct {
 	// unstated.
 	Env []string
 
-	// WorkDir is the working directory for the process (inside the sandbox).
+	// WorkDir is the working directory for the process inside the
+	// sandbox — under a Root, a tree-absolute path resolved inside the
+	// world (across Root and any PathGrants placed into it on rows
+	// presenting Root at "/", or inside Root on rows presenting Root at
+	// its host path).
 	WorkDir string
 
 	// Root, if set, bounds what the process may read to exactly this
@@ -225,16 +249,17 @@ type Spec struct {
 	// substrate — presented at "/" on rows with mount namespaces,
 	// read-only except where a grant says otherwise
 	// (docs/specs/sandbox.md, "Root is world-restriction"). Exec,
-	// WorkDir, grant paths, and RuntimeDir are then tree-absolute, and
-	// the entrypoint comes from the tree. The tree itself is never
-	// written: nothing is created in it, not even transiently. Without
-	// a Root, the Unix Strong and OS rows keep the host's readable view
-	// readable and executable (read-only throughout, all mounts
-	// included) with writes strictly bounded to ReadWrite PathGrants,
-	// RuntimeDir, and standard pseudo-device I/O, while the Windows OS
-	// row (AppContainer) exposes system/package files, the entrypoint's
-	// directory, and stated PathGrants with writes confined to
-	// ReadWrite PathGrants, RuntimeDir, and the container's ephemeral
+	// WorkDir, default grant targets (or PathGrant.Target on rows
+	// presenting Root at "/"), and RuntimeDir are then tree-absolute,
+	// and the entrypoint comes from the composed tree. The tree itself
+	// is never written: nothing is created in it, not even transiently.
+	// Without a Root, the Unix Strong and OS rows keep the host's
+	// readable view readable and executable (read-only throughout, all
+	// mounts included) with writes strictly bounded to ReadWrite
+	// PathGrants, RuntimeDir, and standard pseudo-device I/O, while the
+	// Windows OS row (AppContainer) exposes system/package files, the
+	// entrypoint's directory, and stated PathGrants with writes confined
+	// to ReadWrite PathGrants, RuntimeDir, and the container's ephemeral
 	// package directory. A row with no filesystem restriction at all
 	// (Minimal) cannot bound the world and refuses a stated Root
 	// (ErrUndeliverable).

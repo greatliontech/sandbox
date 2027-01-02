@@ -56,7 +56,7 @@ func (r row) refuses(spec Spec) error {
 		return undeliverable("bounds no open-file count: a Job Object limits memory, CPU time and the process count alone")
 	}
 	if r.tier == OS {
-		return nil
+		return refuseTargetedGrants(spec, undeliverable)
 	}
 	return minimalRefuses(spec, undeliverable)
 }

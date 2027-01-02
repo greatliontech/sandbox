@@ -129,21 +129,23 @@ func TestNewValidation(t *testing.T) {
 		t.Fatalf("TierError with Lacking = %q", teWith.Error())
 	}
 
-	// New must defensively clone Args, Env, and PathGrants.
+	// New must defensively clone Args, Env, and PathGrants (Target included).
 	args := []string{"a"}
 	env := []string{"K=V"}
-	grants := []PathGrant{{Path: "/tmp", Access: ReadOnly}}
-	sb, err := New(Spec{Exec: "/bin/sh", Args: args, Env: env, PathGrants: grants})
+	grants := []PathGrant{{Path: "/tmp", Target: "/mnt", Access: ReadOnly}}
+	sb, err := New(Spec{Exec: "/bin/sh", Root: "/tree", Args: args, Env: env, PathGrants: grants})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	args[0] = "mutated"
 	env[0] = "MUTATED=1"
 	grants[0].Access = ReadWrite
+	grants[0].Target = "/mutated"
 	gotSpec := specOf(sb)
 	if len(gotSpec.Args) != 1 || gotSpec.Args[0] != "a" ||
 		len(gotSpec.Env) != 1 || gotSpec.Env[0] != "K=V" ||
-		len(gotSpec.PathGrants) != 1 || gotSpec.PathGrants[0].Access != ReadOnly {
+		len(gotSpec.PathGrants) != 1 || gotSpec.PathGrants[0].Access != ReadOnly ||
+		gotSpec.PathGrants[0].Target != "/mnt" {
 		t.Fatalf("New did not defensively clone Spec slices: %+v", gotSpec)
 	}
 	// Pre-Start Stats must consistently report AccountingNone with nil error on every platform.
@@ -260,5 +262,122 @@ func TestProbeCacheTransientAndCancellation(t *testing.T) {
 	})
 	if perr != nil || pv != 123 {
 		t.Fatalf("after panic = (%d, %v), want (123, nil)", pv, perr)
+	}
+}
+
+// TestTargetSpellingAndNonPivotedRowRefusals pins portable checkSpelling
+// and non-pivoted row refusals for PathGrant.Target across platforms.
+func TestTargetSpellingAndNonPivotedRowRefusals(t *testing.T) {
+	hostDir := t.TempDir()
+	hostExec := filepath.Join(hostDir, "app")
+
+	validSpecs := []Spec{
+		{Exec: hostExec, PathGrants: []PathGrant{{Path: hostDir}}},
+		{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir}}},
+		{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/src"}}},
+		{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/mnt/sub/work"}}},
+		{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/" + strings.Repeat("a", 255)}}},
+	}
+	for i, sp := range validSpecs {
+		if err := checkSpelling(sp); err != nil {
+			t.Fatalf("validSpecs[%d] checkSpelling(%+v) = %v, want nil", i, sp, err)
+		}
+	}
+
+	faultSpecs := []struct {
+		name string
+		spec Spec
+		want string
+	}{
+		{
+			name: "target without Root",
+			spec: Spec{Exec: hostExec, PathGrants: []PathGrant{{Path: hostDir, Target: "/src"}}},
+			want: "target requires a Root",
+		},
+		{
+			name: "target slash replaces Root",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/"}}},
+			want: "cannot replace Root",
+		},
+		{
+			name: "target relative",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "src"}}},
+			want: "not a clean tree-absolute path",
+		},
+		{
+			name: "target trailing slash",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/src/"}}},
+			want: "not a clean tree-absolute path",
+		},
+		{
+			name: "target double slash",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "//src"}}},
+			want: "not a clean tree-absolute path",
+		},
+		{
+			name: "target internal double slash",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/src//sub"}}},
+			want: "not a clean tree-absolute path",
+		},
+		{
+			name: "target dot",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/src/."}}},
+			want: "not a clean tree-absolute path",
+		},
+		{
+			name: "target dotdot",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/src/.."}}},
+			want: "not a clean tree-absolute path",
+		},
+		{
+			name: "target internal dotdot",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/src/../dst"}}},
+			want: "not a clean tree-absolute path",
+		},
+		{
+			name: "target nul",
+			spec: Spec{Exec: "/app", Root: hostDir, PathGrants: []PathGrant{{Path: hostDir, Target: "/src\x00bad"}}},
+			want: "not a clean tree-absolute path",
+		},
+	}
+	for _, tc := range faultSpecs {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSpelling(tc.spec)
+			if !errors.Is(err, ErrUndeliverable) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("checkSpelling = %v, want ErrUndeliverable containing %q", err, tc.want)
+			}
+		})
+	}
+
+	// Non-pivoted rows (OS and Minimal) refuse any non-empty Target,
+	// even when Target equals Path.
+	sameTarget := filepath.ToSlash(hostDir)
+	if !strings.HasPrefix(sameTarget, "/") {
+		sameTarget = "/same"
+	}
+	for _, tgt := range []string{"/src", sameTarget} {
+		sp := Spec{
+			Exec:       "/app",
+			Root:       hostDir,
+			Network:    true,
+			Limits:     Limits{CPUSeconds: 5},
+			PathGrants: []PathGrant{{Path: hostDir, Target: tgt, Access: ReadWrite}},
+		}
+		if err := osRow().refuses(sp); !errors.Is(err, ErrUndeliverable) {
+			t.Fatalf("osRow().refuses(Target=%q) = %v, want ErrUndeliverable", tgt, err)
+		}
+		if err := minimalRow().refuses(sp); !errors.Is(err, ErrUndeliverable) {
+			t.Fatalf("minimalRow().refuses(Target=%q) = %v, want ErrUndeliverable", tgt, err)
+		}
+	}
+
+	// Direct resolveTree defensive refusals for bad Exec under Root and
+	// Target without Root.
+	tree := treeFor(t)
+	if _, err := resolveTree(Spec{Exec: "/missing", Root: tree}, func(string) error { return nil }); !errors.Is(err, ErrUndeliverable) {
+		t.Fatalf("resolveTree(missing Exec) = %v, want ErrUndeliverable", err)
+	}
+	if _, err := resolveTree(Spec{Exec: hostExec, PathGrants: []PathGrant{{Path: hostDir, Target: "/src"}}}, func(string) error { return nil }); !errors.Is(err, ErrUndeliverable) {
+		t.Fatalf("resolveTree(Target without Root) = %v, want ErrUndeliverable", err)
 	}
 }

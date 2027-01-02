@@ -127,6 +127,8 @@ func fcntlPath(path string, cmd int) (string, error) {
 	return unix.ByteSliceToString(buf[:]), nil
 }
 
+func checkPlatformGrantTarget(_, _ string) error { return nil }
+
 // listedName is name as the directory dir lists it: the entry's own
 // case on a volume that folds case.
 func listedName(dir, name string) (string, error) {

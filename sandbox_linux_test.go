@@ -64,6 +64,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv(probeEnv) == "1" {
 		os.Exit(0)
 	}
+	if os.Getenv(targetAliasChildEnv) == "1" || os.Getenv(composeWorldChildEnv) != "" {
+		os.Exit(m.Run())
+	}
 	if mode := os.Getenv(landlockTCPEnv); mode != "" {
 		landlockTCPChild(mode)
 	}
@@ -3618,6 +3621,15 @@ func TestInitReportsApplicationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	attr := sysProcAttr(strongRow(), false)
+	for _, errno := range []syscall.Errno{syscall.ENOENT, syscall.ENOTDIR, syscall.ELOOP, syscall.EISDIR} {
+		if !isBindRaceErr(fmt.Errorf("wrapped: %w", errno)) {
+			t.Fatalf("isBindRaceErr(%v) = false, want true", errno)
+		}
+	}
+	if isBindRaceErr(fmt.Errorf("wrapped: %w", syscall.EPERM)) || isBindRaceErr(nil) {
+		t.Fatal("isBindRaceErr matched non-race error")
+	}
+
 	status := runInitProtocol(t, initConfig{initCommon: initCommon{Row: Strong.String(), Cmd: "/world", Env: []string{}}, Root: filepath.Join(tree, "etc", "tree-marker")}, attr)
 	if outcome, reason, _ := classifyStatus(status); outcome != initApplyFailed || (!strings.Contains(reason, "pivot") && !strings.Contains(reason, "substrate")) {
 		t.Fatalf("a root that is a file reported as %v %q (status %q)", outcome, reason, status)
@@ -3630,6 +3642,38 @@ func TestInitReportsApplicationFailure(t *testing.T) {
 	}, attr)
 	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "bind") || errno != syscall.ENOENT {
 		t.Fatalf("a vanished bind source reported as %v %q errno=%v (status %q)", outcome, reason, errno, status)
+	}
+
+	// A bind target inside Root or a bind source swapped to a symlink after
+	// parent resolution is refused with ELOOP as an undeliverable intent
+	// without mounting onto the symlink target.
+	hostCanary := must(canonical(t.TempDir()))
+	grantSrc := must(canonical(t.TempDir()))
+	swappedTarget := filepath.Join(tree, "swapped-link-target")
+	if err := os.Symlink(hostCanary, swappedTarget); err != nil {
+		t.Fatal(err)
+	}
+	status = runInitProtocol(t, initConfig{
+		initCommon: initCommon{Row: Strong.String(), Cmd: "/world", Env: []string{}},
+		Root:       tree,
+		StageRoot:  true,
+		Binds:      []bind{{Source: grantSrc, Host: grantSrc, Target: swappedTarget}},
+	}, attr)
+	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "bind") || errno != syscall.ELOOP {
+		t.Fatalf("a symlink-swapped bind target reported as %v %q errno=%v (status %q)", outcome, reason, errno, status)
+	}
+	swappedSource := filepath.Join(must(canonical(t.TempDir())), "swapped-link-source")
+	if err := os.Symlink(hostCanary, swappedSource); err != nil {
+		t.Fatal(err)
+	}
+	status = runInitProtocol(t, initConfig{
+		initCommon: initCommon{Row: Strong.String(), Cmd: "/world", Env: []string{}},
+		Root:       tree,
+		StageRoot:  true,
+		Binds:      []bind{{Source: swappedSource, Host: swappedSource, Target: filepath.Join(tree, "grant-ro")}},
+	}, attr)
+	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "bind") || errno != syscall.ELOOP {
+		t.Fatalf("a symlink-swapped bind source reported as %v %q errno=%v (status %q)", outcome, reason, errno, status)
 	}
 	status = runInitProtocol(t, initConfig{initCommon: initCommon{Row: Strong.String(), WorkDir: "/nonexistent-dir", Cmd: "/world", Env: []string{}}, Root: tree, StageRoot: true}, attr)
 	if outcome, reason, errno := classifyStatus(status); outcome != initRefused || !strings.Contains(reason, "chdir") || errno != syscall.ENOENT {

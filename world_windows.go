@@ -156,6 +156,17 @@ func ownsEntry(p string) (bool, error) {
 // the ladder's windows row).
 const grantsLandInTree = false
 
+func checkPlatformGrantTarget(_, _ string) error { return nil }
+
+// resolveInWorld resolves a tree-absolute path in root on Windows.
+func resolveInWorld(root string, _ []bind, _ []string, p string, _ func(treePath string) error) (os.FileInfo, string, string, error) {
+	fi, rel, err := resolveInTree(root, p)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return fi, rel, filepath.Join(root, filepath.FromSlash(rel)), nil
+}
+
 // resolveInTree resolves a tree-absolute path as the platform's
 // process will: the path cleaned as the platform cleans one (".."
 // applied before any lookup, clamped at the tree), joined to the

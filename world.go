@@ -17,12 +17,14 @@ import (
 // bind is one path exposed into the world: the stated host source, its
 // resolved canonical host path, the canonical target it lands on
 // (inside the tree under a Root, the canonical host path otherwise),
-// and whether it is read-only.
+// its clean tree-absolute target path when placed inside a Root, and
+// whether it is read-only.
 type bind struct {
-	Source   string `json:"source"`
-	Host     string `json:"host,omitempty"`
-	Target   string `json:"target"`
-	ReadOnly bool   `json:"read_only,omitempty"`
+	Source     string `json:"source"`
+	Host       string `json:"host,omitempty"`
+	Target     string `json:"target"`
+	TreeTarget string `json:"tree_target,omitempty"`
+	ReadOnly   bool   `json:"read_only,omitempty"`
 }
 
 func (b bind) hostSource() string {
@@ -32,16 +34,24 @@ func (b bind) hostSource() string {
 	return b.Source
 }
 
+type missingTarget struct {
+	rel      string
+	dir      bool
+	ancestor string
+}
+
 // treeWorld is the platform-neutral resolution of a spec's world: the
-// canonical root where one is stated, the entrypoint resolved inside
-// the tree as a tree-absolute path (the stated path otherwise), and
-// the binds — each grant and the rendezvous directory at the
-// canonical target it lands on. A platform's row maps it to its
-// mechanism: a pivot and binds, an allowlist at host paths.
+// canonical root where one is stated, the entrypoint and working
+// directory resolved inside the world as tree-absolute paths (the
+// stated paths otherwise), and the binds — each grant and the
+// rendezvous directory at the canonical target it lands on. A
+// platform's row maps it to its mechanism: a pivot and binds, an
+// allowlist at host paths.
 type treeWorld struct {
 	root     string
 	specRoot string
 	exec     string
+	workDir  string
 	binds    []bind
 	// hostCmd and hostWorkDir are the entrypoint and the working
 	// directory as a row presenting the tree at its host path sees
@@ -52,15 +62,16 @@ type treeWorld struct {
 	hostWorkDir string
 	// runtime indexes the rendezvous directory's bind, -1 where none.
 	runtime int
-	// mounts, treeUnread, sources, and targets retain the mount
-	// snapshot and resolved host/tree entries (parallel to binds)
-	// computed by resolveTree so platform substrate checks reuse one
-	// mount reading and positive overlap diagnoses precede fallback
-	// unread refusals.
-	mounts     *mounts
-	treeUnread []string
-	sources    []named
-	targets    []named
+	// mounts, treeUnread, sources, targets, and missingTargets retain
+	// the mount snapshot, resolved host/tree entries (parallel to
+	// binds), and missing target stubs computed during resolution so
+	// platform substrate checks reuse one mount reading and positive
+	// overlap diagnoses precede fallback unread refusals.
+	mounts         *mounts
+	treeUnread     []string
+	sources        []named
+	targets        []named
+	missingTargets []missingTarget
 }
 
 // hostNameMax is the longest hostname a row presents: the Linux
@@ -71,8 +82,9 @@ const hostNameMax = 64
 // checkSpelling holds the spec's paths and hostname to their forms
 // before any row reads them: absolute paths — tree-absolute under a
 // Root, spelled from the tree's root with forward slashes on every
-// platform; the host's own otherwise — and a hostname within the
-// length a row could present.
+// platform; the host's own otherwise — clean forward-slash
+// tree-absolute grant targets (other than "/") under a Root, and a
+// hostname within the length a row could present.
 func checkSpelling(spec Spec) error {
 	abs := filepath.IsAbs
 	if spec.Root != "" {
@@ -87,10 +99,24 @@ func checkSpelling(spec Spec) error {
 	if len(spec.Hostname) > hostNameMax {
 		return undeliverablef("hostname %q is longer than %d bytes", spec.Hostname, hostNameMax)
 	}
+	for _, g := range spec.PathGrants {
+		if g.Target == "" {
+			continue
+		}
+		if spec.Root == "" {
+			return undeliverablef("grant %s: target %q: target requires a Root", g.Path, g.Target)
+		}
+		if strings.ContainsRune(g.Target, 0) || !path.IsAbs(g.Target) || path.Clean(g.Target) != g.Target {
+			return undeliverablef("grant %s: target %q is not a clean tree-absolute path", g.Path, g.Target)
+		}
+		if g.Target == "/" {
+			return undeliverablef("grant %s: target / cannot replace Root", g.Path)
+		}
+	}
 	return nil
 }
 
-// resolveWorldTree is the resolution every row begins with: the
+// resolveWorldTree is the resolution non-pivoted rows begin with: the
 // spec's spelling checked, the row's refusals applied, the tree
 // resolved with the row's entrypoint check; the row then maps the
 // tree world onto its mechanism.
@@ -108,34 +134,25 @@ func resolveWorldTree(spec Spec, r row, checkEntry func(hostPath string) error) 
 // has somewhere to land, and resolves the world to canonical paths —
 // the one place the grant-to-target mapping is computed, on every
 // platform (docs/specs/sandbox.md, "Root is world-restriction").
-// Under a Root: the Root is a directory, canonicalized (the
-// platform's canonical: every link the kernel resolves, resolved); the
-// entrypoint and the working directory resolve inside the tree as a
-// file and a directory, links chased as the platform's process will
-// chase them (resolveInTree), the entrypoint then held to checkEntry
-// at its host path; where grants land in the tree (grantsLandInTree),
-// each grant and the rendezvous directory exist on the host and in
-// the tree as the same kind of entry, reached through no symlink at
-// any component — a bind would follow a symlink into the host view
-// and the rooted process into the tree, so the grant would land
-// where the process cannot see it. Without a Root, or where grants
-// land on the host under one, the entrypoint is held to checkEntry
-// as stated, and grants need only exist on the host, their targets
-// the canonical host paths — the mount table records canonical
-// mount points, and a read-only remount must find its own bind
-// there. Grants may not overlap one
-// another or the rendezvous directory. A failure is ErrUndeliverable:
-// the host cannot do what was asked. The spelling and length checks
-// of the entrypoint, the working directory and the hostname, and the
-// row's own refusals, are the caller's, before this.
 func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, error) {
-	t := treeWorld{exec: spec.Exec, hostCmd: spec.Exec, hostWorkDir: spec.WorkDir, runtime: -1}
+	t, err := resolveTreeBinds(spec)
+	if err != nil {
+		return treeWorld{}, err
+	}
+	if err := t.resolveExecAndWorkDir(spec, nil, nil, checkEntry, nil, nil); err != nil {
+		return treeWorld{}, err
+	}
+	return t, nil
+}
+
+// resolveTreeBinds canonicalizes spec.Root (verifying it is a
+// directory when stated) and resolves all PathGrants and RuntimeDir
+// with host-entry containment against Root and pairwise non-overlap
+// across both host sources and tree targets.
+func resolveTreeBinds(spec Spec) (treeWorld, error) {
+	t := treeWorld{exec: spec.Exec, workDir: spec.WorkDir, hostCmd: spec.Exec, hostWorkDir: spec.WorkDir, runtime: -1}
 	var root string
-	if spec.Root == "" {
-		if err := checkEntry(spec.Exec); err != nil {
-			return treeWorld{}, undeliverableCause(err, "exec %s: %v", spec.Exec, err)
-		}
-	} else {
+	if spec.Root != "" {
 		var err error
 		root, err = canonical(spec.Root)
 		if err != nil {
@@ -148,35 +165,9 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 		if !fi.IsDir() {
 			return treeWorld{}, undeliverablef("root %s is not a directory", spec.Root)
 		}
-		fi, resolved, err := resolveInTree(root, spec.Exec)
-		if err != nil {
-			return treeWorld{}, undeliverableCause(err, "exec %s is not in the tree: %v", spec.Exec, err)
-		}
-		if fi.IsDir() {
-			return treeWorld{}, undeliverablef("exec %s is a directory in the tree", spec.Exec)
-		}
-		if err := checkEntry(filepath.Join(root, resolved)); err != nil {
-			return treeWorld{}, undeliverableCause(err, "exec %s: %v", spec.Exec, err)
-		}
 		t.root = root
 		t.specRoot = spec.Root
-		t.exec = resolved
-		t.hostCmd = filepath.Join(root, resolved)
 		t.hostWorkDir = root
-		if spec.WorkDir != "" {
-			// The directory delivered is the one resolved, never the
-			// stated spelling joined to the tree: ".." in the stated
-			// path is clamped at the tree by the resolution and would
-			// climb out of it by the join.
-			fi, wd, err := resolveInTree(root, spec.WorkDir)
-			if err != nil {
-				return treeWorld{}, undeliverableCause(err, "workdir %s is not in the tree: %v", spec.WorkDir, err)
-			}
-			if !fi.IsDir() {
-				return treeWorld{}, undeliverablef("workdir %s is not a directory in the tree", spec.WorkDir)
-			}
-			t.hostWorkDir = filepath.Join(root, wd)
-		}
 	}
 	// The host entries the stated paths name, read once: a grant
 	// whose host entry lies within the tree, or holds it — the host's
@@ -187,10 +178,18 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 	// paths are resolved before the mount table is read: resolving
 	// walks through every directory on the way, which triggers an
 	// automount there, and the mount it attaches must be in the table.
-	type stated struct{ path, what, host string }
+	type stated struct {
+		path, target, what, host string
+		readOnly                 bool
+	}
 	var paths []stated
 	for _, g := range spec.PathGrants {
-		paths = append(paths, stated{path: g.Path, what: "grant"})
+		paths = append(paths, stated{
+			path:     g.Path,
+			target:   g.Target,
+			what:     "grant",
+			readOnly: g.Access == ReadOnly,
+		})
 	}
 	if spec.RuntimeDir != "" {
 		paths = append(paths, stated{path: spec.RuntimeDir, what: "runtime dir"})
@@ -210,33 +209,38 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 			return treeWorld{}, undeliverableCause(err, "the host's mounts: %v", err)
 		}
 	}
-	hosts := map[string]named{}
-	for _, p := range paths {
+	byHost := make(map[string]named, len(paths))
+	hostEntries := make([]named, len(paths))
+	hasHost := make([]bool, len(paths))
+	for i, p := range paths {
 		if p.host == "" {
+			continue
+		}
+		if cached, ok := byHost[p.host]; ok {
+			hostEntries[i] = cached
+			hasHost[i] = true
 			continue
 		}
 		e, unread, err := hostEntry(m, p.host, true)
 		if err != nil {
 			return treeWorld{}, undeliverableCause(err, "%s %s: %v", p.what, p.path, err)
 		}
-		if len(e) == 0 {
-			return treeWorld{}, undeliverablef("%s %s: cannot be read", p.what, p.path)
-		}
-		hosts[p.path] = named{e, unread}
+		n := named{e, unread}
+		byHost[p.host] = n
+		hostEntries[i] = n
+		hasHost[i] = true
 	}
 	if root != "" && len(paths) > 0 {
 		tree, treeUnread, err := hostEntry(m, root, false)
 		if err != nil {
 			return treeWorld{}, undeliverableCause(err, "root %s: %v", spec.Root, err)
 		}
-		t.specRoot = spec.Root
 		t.treeUnread = treeUnread
-		for _, p := range paths {
-			h, ok := hosts[p.path]
-			if !ok {
+		for i, p := range paths {
+			if !hasHost[i] {
 				continue
 			}
-			switch rel, via := h.entry.judge(tree); rel {
+			switch rel, via := hostEntries[i].entry.judge(tree); rel {
 			case sameEntry:
 				return treeWorld{}, undeliverablef("%s %s is the tree %s%s", p.what, p.path, spec.Root, via)
 			case withinEntry:
@@ -246,30 +250,6 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 			}
 		}
 	}
-	var binds []bind
-	for _, g := range spec.PathGrants {
-		b, err := resolveGrant(root, g.Path, "grant")
-		if err != nil {
-			return treeWorld{}, err
-		}
-		b.ReadOnly = g.Access == ReadOnly
-		binds = append(binds, b)
-	}
-	if spec.RuntimeDir != "" {
-		b, err := resolveGrant(root, spec.RuntimeDir, "runtime dir")
-		if err != nil {
-			return treeWorld{}, err
-		}
-		fi, err := os.Stat(spec.RuntimeDir)
-		if err != nil {
-			return treeWorld{}, undeliverableCause(err, "runtime dir %s: %v", spec.RuntimeDir, err)
-		}
-		if !fi.IsDir() {
-			return treeWorld{}, undeliverablef("runtime dir %s is not a directory", spec.RuntimeDir)
-		}
-		t.runtime = len(binds)
-		binds = append(binds, b)
-	}
 	// Overlap is judged by identity on the host entries and on the
 	// entries they land on, where two stated spellings of one
 	// directory — or a symlink into another grant's subtree — meet:
@@ -277,37 +257,93 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 	// an allowlist, which unites their rights on the one inode, and
 	// two over one entry of the tree none under binds.
 	type placed struct {
-		bind           bind
-		source, target named
+		bind         bind
+		source       named
+		target       named
+		ancestor     named
+		missing      bool
+		missingRel   string
+		ancestorPath string
 	}
-	var placements []placed
-	for i, b := range binds {
-		what := "grant"
-		if i == t.runtime {
-			what = "runtime dir"
+	binds := make([]bind, 0, len(paths))
+	placements := make([]placed, 0, len(paths))
+	for i, p := range paths {
+		gp, hostFI, err := resolveGrant(root, p.path, p.target, p.what)
+		if err != nil {
+			return treeWorld{}, err
 		}
-		p := placed{bind: b}
-		var ok bool
-		if p.source, ok = hosts[b.Source]; !ok {
-			return treeWorld{}, undeliverablef("%s %s: cannot be read", what, b.Source)
-		}
-		p.target = p.source
-		if root != "" && grantsLandInTree {
-			e, unread, err := hostEntry(m, b.Target, true)
-			if err != nil {
-				return treeWorld{}, undeliverableCause(err, "%s %s: %v", what, b.Source, err)
+		if p.what == "runtime dir" {
+			if !hostFI.IsDir() {
+				return treeWorld{}, undeliverablef("runtime dir %s is not a directory", p.path)
 			}
-			p.target = named{e, unread}
+			t.runtime = len(binds)
+		} else {
+			gp.bind.ReadOnly = p.readOnly
 		}
-		placements = append(placements, p)
+		if !hasHost[i] {
+			return treeWorld{}, undeliverablef("%s %s: cannot be read", p.what, p.path)
+		}
+		src := hostEntries[i]
+		pl := placed{
+			bind:         gp.bind,
+			source:       src,
+			target:       src,
+			missing:      gp.missing,
+			missingRel:   gp.missingRel,
+			ancestorPath: gp.ancestorPath,
+		}
+		if root != "" && grantsLandInTree {
+			if !gp.missing {
+				e, unread, err := hostEntry(m, gp.bind.Target, true)
+				if err != nil {
+					return treeWorld{}, undeliverableCause(err, "%s %s: %v", p.what, p.path, err)
+				}
+				pl.target = named{e, unread}
+			} else {
+				e, unread, err := hostEntry(m, gp.ancestorPath, false)
+				if err != nil {
+					return treeWorld{}, undeliverableCause(err, "%s %s: %v", p.what, p.path, err)
+				}
+				pl.ancestor = named{e, unread}
+				pl.target = pl.ancestor
+				t.missingTargets = append(t.missingTargets, missingTarget{
+					rel:      gp.stageRel,
+					dir:      gp.stageDir,
+					ancestor: gp.ancestorPath,
+				})
+			}
+		}
+		binds = append(binds, gp.bind)
+		placements = append(placements, pl)
 	}
 	for i, a := range placements {
 		for _, b := range placements[i+1:] {
 			if rel, via := a.source.entry.judge(b.source.entry); rel != apart {
 				return treeWorld{}, undeliverablef("grants %s and %s overlap%s", a.bind.Source, b.bind.Source, via)
 			}
-			if rel, via := a.target.entry.judge(b.target.entry); rel != apart {
-				return treeWorld{}, undeliverablef("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
+			if root != "" && grantsLandInTree {
+				if a.bind.TreeTarget == b.bind.TreeTarget || within(a.bind.TreeTarget, b.bind.TreeTarget) || within(b.bind.TreeTarget, a.bind.TreeTarget) {
+					return treeWorld{}, undeliverablef("grants %s and %s overlap in the tree (%s and %s)", a.bind.Source, b.bind.Source, a.bind.TreeTarget, b.bind.TreeTarget)
+				}
+				switch {
+				case !a.missing && !b.missing:
+					if rel, via := a.target.entry.judge(b.target.entry); rel != apart {
+						return treeWorld{}, undeliverablef("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
+					}
+				case !a.missing && b.missing:
+					if rel, via := a.target.entry.judge(b.ancestor.entry); rel == sameEntry || rel == holdsEntry {
+						return treeWorld{}, undeliverablef("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
+					}
+				case a.missing && !b.missing:
+					if rel, via := b.target.entry.judge(a.ancestor.entry); rel == sameEntry || rel == holdsEntry {
+						return treeWorld{}, undeliverablef("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
+					}
+				default:
+					if rel, via := a.ancestor.entry.judge(b.ancestor.entry); rel == sameEntry &&
+						(a.missingRel == b.missingRel || within("/"+a.missingRel, "/"+b.missingRel) || within("/"+b.missingRel, "/"+a.missingRel)) {
+						return treeWorld{}, undeliverablef("grants %s and %s overlap in the tree%s", a.bind.Source, b.bind.Source, via)
+					}
+				}
 			}
 		}
 	}
@@ -322,6 +358,100 @@ func resolveTree(spec Spec, checkEntry func(hostPath string) error) (treeWorld, 
 	t.sources = sources
 	t.targets = targets
 	return t, nil
+}
+
+// resolveExecAndWorkDir resolves spec.Exec and spec.WorkDir once
+// against the world t represents (across [t.root + overlay] on pivoted
+// rows, raw t.root on non-pivoted rooted rows, or "/" on rootless
+// rows), invoking visitExec and visitWorkDir on intermediate and final
+// steps where provided and checking the resolved host entrypoint via
+// checkEntry.
+func (t *treeWorld) resolveExecAndWorkDir(
+	spec Spec,
+	overlay []bind,
+	substrateDirs []string,
+	checkEntry func(hostPath string) error,
+	visitExec func(treePath string) error,
+	visitWorkDir func(treePath string) error,
+) error {
+	if t.root != "" {
+		fi, resolved, execHost, err := resolveInWorld(t.root, overlay, substrateDirs, spec.Exec, visitExec)
+		if err != nil {
+			if errors.Is(err, ErrUndeliverable) {
+				return err
+			}
+			return undeliverableCause(err, "exec %s is not in the tree: %v", spec.Exec, err)
+		}
+		if fi.IsDir() {
+			return undeliverablef("exec %s is a directory in the tree", spec.Exec)
+		}
+		if err := checkEntry(execHost); err != nil {
+			return undeliverableCause(err, "exec %s: %v", spec.Exec, err)
+		}
+		t.exec = resolved
+		t.hostCmd = execHost
+		t.workDir = ""
+		t.hostWorkDir = t.root
+		if spec.WorkDir != "" {
+			// The directory delivered is the one resolved, never the
+			// stated spelling joined to the tree: ".." in the stated
+			// path is clamped at the tree by the resolution and would
+			// climb out of it by the join.
+			fi, wd, wdHost, err := resolveInWorld(t.root, overlay, substrateDirs, spec.WorkDir, visitWorkDir)
+			if err != nil {
+				if errors.Is(err, ErrUndeliverable) {
+					return err
+				}
+				return undeliverableCause(err, "workdir %s is not in the tree: %v", spec.WorkDir, err)
+			}
+			if !fi.IsDir() {
+				return undeliverablef("workdir %s is not a directory in the tree", spec.WorkDir)
+			}
+			t.workDir = wd
+			t.hostWorkDir = wdHost
+		}
+		return nil
+	}
+	if visitExec == nil && visitWorkDir == nil {
+		if err := checkEntry(spec.Exec); err != nil {
+			return undeliverableCause(err, "exec %s: %v", spec.Exec, err)
+		}
+		return nil
+	}
+	fi, _, execHost, err := resolveInWorld("/", nil, nil, spec.Exec, visitExec)
+	if err != nil {
+		if errors.Is(err, ErrUndeliverable) {
+			return err
+		}
+		return undeliverableCause(err, "exec %s: %v", spec.Exec, err)
+	}
+	if fi.IsDir() {
+		return undeliverablef("exec %s is a directory", spec.Exec)
+	}
+	if err := checkEntry(execHost); err != nil {
+		return undeliverableCause(err, "exec %s: %v", spec.Exec, err)
+	}
+	statedWD := spec.WorkDir
+	if statedWD == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return undeliverableCause(err, "workdir: %v", err)
+		}
+		statedWD = wd
+	}
+	wdFI, resolvedWD, _, err := resolveInWorld("/", nil, nil, statedWD, visitWorkDir)
+	if err != nil {
+		if errors.Is(err, ErrUndeliverable) {
+			return err
+		}
+		return undeliverableCause(err, "workdir %s: %v", statedWD, err)
+	}
+	if !wdFI.IsDir() {
+		return undeliverablef("workdir %s is not a directory", statedWD)
+	}
+	t.workDir = resolvedWD
+	t.hostWorkDir = resolvedWD
+	return nil
 }
 
 // checkUnread refuses any root, grant, or rendezvous directory carrying
@@ -762,14 +892,24 @@ func (e entry) judge(o entry) (relation, string) {
 	return apart, ""
 }
 
-// resolveGrant validates one stated path and computes its bind.
-func resolveGrant(root, p, what string) (bind, error) {
+type grantPlacement struct {
+	bind         bind
+	missing      bool
+	ancestorPath string
+	missingRel   string
+	stageRel     string
+	stageDir     bool
+}
+
+// resolveGrant validates one stated path and computes its bind and
+// tree-target placement.
+func resolveGrant(root, p, explicitTarget, what string) (grantPlacement, os.FileInfo, error) {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
-		return bind{}, undeliverablef("%s %q is not a clean absolute path", what, p)
+		return grantPlacement{}, nil, undeliverablef("%s %q is not a clean absolute path", what, p)
 	}
 	hostFI, err := os.Stat(p)
 	if err != nil {
-		return bind{}, undeliverableCause(err, "%s %s: %v", what, p, err)
+		return grantPlacement{}, nil, undeliverableCause(err, "%s %s: %v", what, p, err)
 	}
 	// A file granted under a Root with another name on the host could
 	// be the tree's own file under that name — a hard link into the
@@ -777,22 +917,70 @@ func resolveGrant(root, p, what string) (bind, error) {
 	if root != "" && !hostFI.IsDir() {
 		n, err := fileLinks(p)
 		if err != nil {
-			return bind{}, undeliverableCause(err, "%s %s: %v", what, p, err)
+			return grantPlacement{}, nil, undeliverableCause(err, "%s %s: %v", what, p, err)
 		}
 		if n > 1 {
-			return bind{}, undeliverablef("%s %s has %d names on the host; a file granted under a Root has one", what, p, n)
+			return grantPlacement{}, nil, undeliverablef("%s %s has %d names on the host; a file granted under a Root has one", what, p, n)
 		}
 	}
 	host, err := canonical(p)
 	if err != nil {
-		return bind{}, undeliverableCause(err, "%s %s: %v", what, p, err)
+		return grantPlacement{}, nil, undeliverableCause(err, "%s %s: %v", what, p, err)
 	}
 	if root == "" || !grantsLandInTree {
+		if explicitTarget != "" {
+			return grantPlacement{}, nil, undeliverablef("%s %s: target %q requires a pivoted Root", what, p, explicitTarget)
+		}
 		// A grant lands at its host path: canonical, where the mount
 		// table records it; and on a platform where the tree is never
 		// presented at "/" and a host path has no spelling inside it,
 		// under a Root as well.
-		return bind{Source: p, Host: host, Target: host}, nil
+		return grantPlacement{bind: bind{Source: p, Host: host, Target: host}}, hostFI, nil
+	}
+	if explicitTarget != "" {
+		if err := checkPlatformGrantTarget(p, explicitTarget); err != nil {
+			return grantPlacement{}, nil, err
+		}
+		dir := root
+		segs := strings.Split(strings.TrimPrefix(explicitTarget, "/"), "/")
+		for i, seg := range segs {
+			next := filepath.Join(dir, seg)
+			fi, err := os.Lstat(next)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return grantPlacement{}, nil, undeliverableCause(err, "%s %s (target %s): %v", what, p, explicitTarget, err)
+				}
+				for _, remSeg := range segs[i:] {
+					if len(remSeg) > 255 {
+						return grantPlacement{}, nil, undeliverableCause(syscall.ENAMETOOLONG, "%s %s (target %s): %v", what, p, explicitTarget, syscall.ENAMETOOLONG)
+					}
+				}
+				return grantPlacement{
+					bind:         bind{Source: p, Host: host, Target: filepath.Join(root, explicitTarget), TreeTarget: explicitTarget},
+					missing:      true,
+					ancestorPath: dir,
+					missingRel:   strings.Join(segs[i:], "/"),
+					stageRel:     strings.TrimPrefix(explicitTarget, "/"),
+					stageDir:     hostFI.IsDir(),
+				}, hostFI, nil
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return grantPlacement{}, nil, undeliverablef("%s %s (target %s) passes through a symlink in the tree (%s)", what, p, explicitTarget, strings.TrimPrefix(next, root))
+			}
+			if i < len(segs)-1 {
+				if !fi.IsDir() {
+					return grantPlacement{}, nil, undeliverableCause(syscall.ENOTDIR, "%s %s (target %s) passes through non-directory %s in the tree: %v", what, p, explicitTarget, strings.TrimPrefix(next, root), syscall.ENOTDIR)
+				}
+				dir = next
+				continue
+			}
+			if fi.IsDir() != hostFI.IsDir() {
+				return grantPlacement{}, nil, undeliverablef("%s %s (target %s) is a %s on the host but a %s in the tree", what, p, explicitTarget, kind(hostFI.IsDir()), kind(fi.IsDir()))
+			}
+		}
+		return grantPlacement{
+			bind: bind{Source: p, Host: host, Target: filepath.Join(root, explicitTarget), TreeTarget: explicitTarget},
+		}, hostFI, nil
 	}
 	// Every component of the target, walked from the tree down, must
 	// be a real entry: a symlink anywhere on the way is a target the
@@ -802,16 +990,18 @@ func resolveGrant(root, p, what string) (bind, error) {
 		dir = filepath.Join(dir, seg)
 		fi, err := os.Lstat(dir)
 		if err != nil {
-			return bind{}, undeliverableCause(err, "%s %s has no target in the tree: %v", what, p, err)
+			return grantPlacement{}, nil, undeliverableCause(err, "%s %s has no target in the tree: %v", what, p, err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return bind{}, undeliverablef("%s %s passes through a symlink in the tree (%s)", what, p, strings.TrimPrefix(dir, root))
+			return grantPlacement{}, nil, undeliverablef("%s %s passes through a symlink in the tree (%s)", what, p, strings.TrimPrefix(dir, root))
 		}
 		if dir == filepath.Join(root, p) && fi.IsDir() != hostFI.IsDir() {
-			return bind{}, undeliverablef("%s %s is a %s on the host but a %s in the tree", what, p, kind(hostFI.IsDir()), kind(fi.IsDir()))
+			return grantPlacement{}, nil, undeliverablef("%s %s is a %s on the host but a %s in the tree", what, p, kind(hostFI.IsDir()), kind(fi.IsDir()))
 		}
 	}
-	return bind{Source: p, Host: host, Target: filepath.Join(root, p)}, nil
+	return grantPlacement{
+		bind: bind{Source: p, Host: host, Target: filepath.Join(root, p), TreeTarget: p},
+	}, hostFI, nil
 }
 
 func kind(dir bool) string {

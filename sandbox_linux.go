@@ -35,11 +35,12 @@ import (
 // canonical mount points) agree on one string.
 type initConfig struct {
 	initCommon
-	Hostname  string `json:"hostname,omitempty"`
-	AsInit    bool   `json:"as_init,omitempty"`
-	Root      string `json:"root,omitempty"`
-	StageRoot bool   `json:"stage_root,omitempty"`
-	Binds     []bind `json:"binds,omitempty"`
+	Hostname     string                `json:"hostname,omitempty"`
+	AsInit       bool                  `json:"as_init,omitempty"`
+	Root         string                `json:"root,omitempty"`
+	StageRoot    bool                  `json:"stage_root,omitempty"`
+	StageTargets []nslinux.StageTarget `json:"stage_targets,omitempty"`
+	Binds        []bind                `json:"binds,omitempty"`
 	// LateRlimits and PidsMax land right before exec: the process-count
 	// and address-space bounds that fit the payload do not fit the
 	// multithreaded init and its runtime's reservations.
@@ -143,18 +144,19 @@ func (s *linuxSandbox) Start(ctx context.Context) error {
 
 	supervised := r.tier == Strong && !s.spec.AsInit
 	cfg := initConfig{
-		initCommon:  initCommon{Row: r.tier.String(), WorkDir: w.workDir, Rlimits: b.rlimits, Cmd: w.cmd, Args: s.spec.Args, Env: payloadEnv(s.spec)},
-		Hostname:    s.spec.Hostname,
-		AsInit:      s.spec.AsInit,
-		Root:        w.root,
-		StageRoot:   w.stageRoot,
-		Binds:       w.binds,
-		LateRlimits: b.late,
-		PidsMax:     b.pidsMax,
-		MeasureCPU:  b.cpu > 0,
-		Landlock:    w.landlock,
-		LandlockABI: facts.landlockABI,
-		DenyNetwork: r.tier == OS && !s.spec.Network,
+		initCommon:   initCommon{Row: r.tier.String(), WorkDir: w.workDir, Rlimits: b.rlimits, Cmd: w.cmd, Args: s.spec.Args, Env: payloadEnv(s.spec)},
+		Hostname:     s.spec.Hostname,
+		AsInit:       s.spec.AsInit,
+		Root:         w.root,
+		StageRoot:    w.stageRoot,
+		StageTargets: w.stageTargets,
+		Binds:        w.binds,
+		LateRlimits:  b.late,
+		PidsMax:      b.pidsMax,
+		MeasureCPU:   b.cpu > 0,
+		Landlock:     w.landlock,
+		LandlockABI:  facts.landlockABI,
+		DenyNetwork:  r.tier == OS && !s.spec.Network,
 	}
 	if b.cgroup != nil && b.pidsMax > 0 {
 		cfg.PidsMaxFile = filepath.Join(b.cgroup.Dir, "pids.max")
@@ -277,94 +279,137 @@ func (s *linuxSandbox) Start(ctx context.Context) error {
 // over the same world at its host paths, and the entrypoint and
 // working directory as the init sees them.
 type world struct {
-	root      string
-	stageRoot bool
-	binds     []bind
-	landlock  []nslinux.LandlockRule
-	cmd       string
-	workDir   string
+	root         string
+	stageRoot    bool
+	stageTargets []nslinux.StageTarget
+	binds        []bind
+	landlock     []nslinux.LandlockRule
+	cmd          string
+	workDir      string
 }
 
 // resolveWorld checks, before anything is cloned, that every stated
 // intent has somewhere to land on row r: the spelling checks, the
-// row's own refusals, then the tree resolution every platform
-// shares (resolveTree), mapped to the row's mechanism. Under a Root,
-// the Strong row pivots to the tree and binds the grants and the
-// rendezvous directory inside it; without a Root, it remounts the
-// private host mount tree read-only except ReadWrite grants and the
-// rendezvous directory and mounts the isolated read-only /proc and
-// minimal /dev substrate. The OS row has no mount namespace, so it
-// cannot present a tree at "/" (docs/specs/sandbox.md, "Root is
-// world-restriction"): under a Root it allowlists the tree read/exec,
-// the five basic /dev pseudo-devices read/write, ReadOnly grants
-// read/exec, and ReadWrite grants and the rendezvous directory
-// read/write (requiring a static ELF entrypoint via checkELF); without
-// a Root it allowlists "/" read/exec with the same five /dev
-// pseudo-devices and grant rules so the host view is readable and
-// executable (dynamic executables and scripts load normally) while
-// writes outside ReadWrite grants and the rendezvous directory remain
-// denied. A failure is ErrUndeliverable: the host cannot do what was
-// asked. landlockABI is the ABI the OS row's rights are spelled for.
+// row's own refusals, then the shared bind resolution and single
+// world-view entrypoint/workdir walk, mapped to the row's mechanism.
+// Under a Root, the Strong row pivots to the tree (staging missing
+// /proc, /dev, and targeted grant stubs on an in-memory tmpfs without
+// mutating Root) and binds the grants and the rendezvous directory
+// inside it; without a Root, it remounts the private host mount tree
+// read-only except ReadWrite grants and the rendezvous directory and
+// mounts the isolated read-only /proc and minimal /dev substrate. The
+// OS row has no mount namespace, so it cannot present a tree at "/"
+// (docs/specs/sandbox.md, "Root is world-restriction"): under a Root it
+// allowlists the tree read/exec, the five basic /dev pseudo-devices
+// read/write, ReadOnly grants read/exec, and ReadWrite grants and the
+// rendezvous directory read/write (requiring a static ELF entrypoint
+// via checkELF); without a Root it allowlists "/" read/exec with the
+// same five /dev pseudo-devices and grant rules so the host view is
+// readable and executable (dynamic executables and scripts load
+// normally) while writes outside ReadWrite grants and the rendezvous
+// directory remain denied. A failure is ErrUndeliverable: the host
+// cannot do what was asked. landlockABI is the ABI the OS row's rights
+// are spelled for.
 func resolveWorld(spec Spec, r row, landlockABI int) (world, error) {
+	if err := checkSpelling(spec); err != nil {
+		return world{}, err
+	}
+	if err := r.refuses(spec); err != nil {
+		return world{}, err
+	}
+	t, err := resolveTreeBinds(spec)
+	if err != nil {
+		return world{}, err
+	}
 	// The native-ABI rule is the Strong and OS rows': their guard
 	// kills a foreign-ABI call, so a foreign entrypoint could not run
 	// there; under a Root the OS row loads static entrypoints only.
-	checkEntry := func(string) error { return nil }
+	var checkEntry func(string) error
 	switch r.tier {
 	case Strong:
 		checkEntry = func(p string) error { return checkELF(p, false) }
 	case OS:
 		checkEntry = func(p string) error { return checkELF(p, spec.Root != "") }
 	}
-	t, err := resolveWorldTree(spec, r, checkEntry)
-	if err != nil {
-		return world{}, err
-	}
-	w := world{cmd: spec.Exec, workDir: spec.WorkDir, root: t.root}
-	if r.tier == OS {
-		// The tree at its host path: the entrypoint inside it, and
-		// the working directory too — the tree's root where none is
-		// stated, as the pivoted row's "/" is, never the caller's.
-		w.cmd, w.workDir = t.hostCmd, t.hostWorkDir
-	}
 	// A row without a mount namespace binds nothing: its read-write
 	// grants and rendezvous directory are the host paths they already
 	// are. The OS row allowlists them there instead.
 	switch r.tier {
 	case Strong:
+		var (
+			rootUnreadErr error
+			stage         bool
+			stageTargets  []nslinux.StageTarget
+		)
 		if t.root != "" {
-			stage, resolvedWD, err := checkRootSubstrate(t, spec.Root, spec.Exec, spec.WorkDir)
+			stage, stageTargets, rootUnreadErr, err = checkRootSubstrate(t, spec.Root)
 			if err != nil {
 				return world{}, err
 			}
-			w.stageRoot = stage
-			w.workDir = resolvedWD
-		} else {
-			if w.workDir == "" {
-				wd, err := os.Getwd()
-				if err != nil {
-					return world{}, undeliverableCause(err, "workdir: %v", err)
-				}
-				t.hostWorkDir = wd
-			}
-			resolvedWD, err := checkHostSubstrate(t)
-			if err != nil {
-				return world{}, err
-			}
-			t.hostWorkDir = resolvedWD
-			w.workDir = resolvedWD
 		}
-		w.binds = t.binds
+		visitExec := func(cur string) error { return checkSubstrateExec(spec.Exec, cur) }
+		visitWD := func(cur string) error { return checkSubstrateWorkDir("/", cur) }
+		var substrateDirs []string
+		if t.root != "" {
+			substrateDirs = []string{"/proc", "/dev"}
+		}
+		if err := t.resolveExecAndWorkDir(spec, t.binds, substrateDirs, checkEntry, visitExec, visitWD); err != nil {
+			return world{}, err
+		}
+		subRoot := "/"
+		if t.root != "" {
+			subRoot = t.root
+		}
+		bindsUnreadErr, err := checkLinuxSubstrateBinds(subRoot, t)
+		if err != nil {
+			return world{}, err
+		}
+		if rootUnreadErr != nil {
+			return world{}, rootUnreadErr
+		}
+		if bindsUnreadErr != nil {
+			return world{}, bindsUnreadErr
+		}
+		if err := t.checkUnread(); err != nil {
+			return world{}, err
+		}
+		return world{
+			root:         t.root,
+			stageRoot:    stage,
+			stageTargets: stageTargets,
+			binds:        t.binds,
+			cmd:          spec.Exec,
+			workDir:      t.workDir,
+		}, nil
 	case OS:
+		if err := t.resolveExecAndWorkDir(spec, nil, nil, checkEntry, nil, nil); err != nil {
+			return world{}, err
+		}
 		if err := checkOSRootSubstrate(spec.Root, t); err != nil {
 			return world{}, err
 		}
-		w.landlock = landlockRules(t.root, t.binds, landlockABI)
+		if err := t.checkUnread(); err != nil {
+			return world{}, err
+		}
+		return world{
+			root:     t.root,
+			landlock: landlockRules(t.root, t.binds, landlockABI),
+			cmd:      t.hostCmd,
+			workDir:  t.hostWorkDir,
+		}, nil
+	default:
+		if err := t.checkUnread(); err != nil {
+			return world{}, err
+		}
+		return world{
+			cmd:     spec.Exec,
+			workDir: spec.WorkDir,
+		}, nil
 	}
-	if err := t.checkUnread(); err != nil {
-		return world{}, err
-	}
-	return w, nil
+}
+
+func checkPlatformGrantTarget(source, target string) error {
+	return checkSubstrateTreePath(fmt.Sprintf("grant %s (target %s)", source, target), target)
 }
 
 func linuxSubstrateSubtree(rel string) (string, bool) {
@@ -444,42 +489,6 @@ func checkSubstrateWorkDir(root, workDir string) error {
 	return nil
 }
 
-// checkStrongExecAndWorkDir walks statedExec and (when non-empty)
-// statedWorkDir inside subRoot, refusing any path or intermediate
-// symlink hop that collides with the Strong row's /proc or /dev
-// execution substrate, and returns the resolved tree-absolute working
-// directory.
-func checkStrongExecAndWorkDir(subRoot, statedExec, statedWorkDir string) (string, error) {
-	execFI, _, err := walkInTree(subRoot, statedExec, func(cur string) error {
-		return checkSubstrateExec(statedExec, cur)
-	})
-	if err != nil {
-		if errors.Is(err, ErrUndeliverable) {
-			return "", err
-		}
-		return "", undeliverableCause(err, "exec %s: %v", statedExec, err)
-	}
-	if execFI.IsDir() {
-		return "", undeliverablef("exec %s is a directory", statedExec)
-	}
-	if statedWorkDir == "" {
-		return "", nil
-	}
-	wdFI, resolvedWD, err := walkInTree(subRoot, statedWorkDir, func(cur string) error {
-		return checkSubstrateWorkDir("/", cur)
-	})
-	if err != nil {
-		if errors.Is(err, ErrUndeliverable) {
-			return "", err
-		}
-		return "", undeliverableCause(err, "workdir %s: %v", statedWorkDir, err)
-	}
-	if !wdFI.IsDir() {
-		return "", undeliverablef("workdir %s is not a directory", statedWorkDir)
-	}
-	return resolvedWD, nil
-}
-
 func linuxSubstrateTargets() []string {
 	linuxDevices := nslinux.LinuxDevices()
 	devs := make([]string, 0, len(linuxDevices)+2)
@@ -532,40 +541,27 @@ func checkLinuxSubstrateBinds(subRoot string, t treeWorld) (unreadErr, err error
 	return t.judgeSubstrateDevices("Linux execution substrate", linuxSubstrateTargets(), false, false)
 }
 
-// checkHostSubstrate verifies that the Strong row without a Root can
-// mount its isolated /proc and /dev over "/" without colliding with
-// t.exec, t.hostWorkDir, or any caller bind, returning the canonical
-// resolved working directory.
-func checkHostSubstrate(t treeWorld) (string, error) {
-	resolvedWD, err := checkStrongExecAndWorkDir("/", t.exec, t.hostWorkDir)
-	if err != nil {
-		return "", err
-	}
-	bindsUnreadErr, err := checkLinuxSubstrateBinds("/", t)
-	if err != nil {
-		return "", err
-	}
-	if bindsUnreadErr != nil {
-		return "", bindsUnreadErr
-	}
-	return resolvedWD, nil
-}
-
 // checkRootSubstrate verifies that the Linux Strong row can mount the
-// execution substrate (/proc and /dev) inside t.root without modifying
-// t.root or colliding with t.root itself, statedExec, statedWorkDir, or
-// any caller bind: t.root may not target "/", hop through /proc or
-// /dev, or overlap /proc, /dev, or the five substrate devices; /proc
-// and /dev in t.root must either be absent (triggering non-mutating
-// tmpfs staging, which requires reading t.root) or real non-symlink
-// directories; statedExec may not reside at, beneath, or hop through
-// /proc or /dev; statedWorkDir may not lie beneath or hop through /proc
-// or /dev; and no bind target, source hop, or host entry may collide
-// with /proc or /dev.
-func checkRootSubstrate(t treeWorld, specRoot, statedExec, statedWorkDir string) (stageRoot bool, resolvedWD string, err error) {
-	rootUnreadErr, err := checkLinuxRootSubstrate(specRoot, t)
+// execution substrate (/proc and /dev) and any missing targeted grant
+// stubs inside t.root without modifying t.root or colliding with t.root
+// itself: t.root may not target "/", hop through /proc or /dev, or
+// overlap /proc, /dev, or the five substrate devices; /proc and /dev in
+// t.root must either be absent or real non-symlink directories; and
+// whenever tmpfs staging is required (/proc absent, /dev absent, or
+// missing targeted grants), t.root and every existing expanded ancestor
+// directory in t.root must be readable so unsearchable/unreadable
+// ancestors fail pre-clone as ErrUndeliverable.
+func checkRootSubstrate(t treeWorld, specRoot string) (stageRoot bool, stageTargets []nslinux.StageTarget, rootUnreadErr, err error) {
+	rootUnreadErr, err = checkLinuxRootSubstrate(specRoot, t)
 	if err != nil {
-		return false, "", err
+		return false, nil, nil, err
+	}
+	if len(t.missingTargets) > 0 {
+		stageRoot = true
+		stageTargets = make([]nslinux.StageTarget, len(t.missingTargets))
+		for i, mt := range t.missingTargets {
+			stageTargets[i] = nslinux.StageTarget{Rel: mt.rel, Dir: mt.dir}
+		}
 	}
 	for _, sub := range []string{"proc", "dev"} {
 		fi, lerr := os.Lstat(filepath.Join(t.root, sub))
@@ -573,33 +569,38 @@ func checkRootSubstrate(t treeWorld, specRoot, statedExec, statedWorkDir string)
 		case errors.Is(lerr, os.ErrNotExist):
 			stageRoot = true
 		case lerr != nil:
-			return false, "", undeliverableCause(lerr, "root /%s: %v", sub, lerr)
+			return false, nil, nil, undeliverableCause(lerr, "root /%s: %v", sub, lerr)
 		case fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir():
-			return false, "", undeliverablef("root /%s is not a directory", sub)
+			return false, nil, nil, undeliverablef("root /%s is not a directory", sub)
 		}
 	}
 	if stageRoot {
 		f, oerr := os.Open(t.root)
 		if oerr != nil {
-			return false, "", undeliverableCause(oerr, "root %s cannot be read for substrate staging: %v", t.root, oerr)
+			return false, nil, nil, undeliverableCause(oerr, "root %s cannot be read for substrate staging: %v", t.root, oerr)
 		}
 		_ = f.Close()
+		checked := map[string]bool{t.root: true}
+		for _, mt := range t.missingTargets {
+			dir := t.root
+			for _, seg := range strings.Split(mt.rel, "/") {
+				if dir == mt.ancestor {
+					break
+				}
+				dir = filepath.Join(dir, seg)
+				if checked[dir] {
+					continue
+				}
+				checked[dir] = true
+				af, aerr := os.Open(dir)
+				if aerr != nil {
+					return false, nil, nil, undeliverableCause(aerr, "root %s cannot be read for target staging: %v", dir, aerr)
+				}
+				_ = af.Close()
+			}
+		}
 	}
-	resolvedWD, err = checkStrongExecAndWorkDir(t.root, statedExec, statedWorkDir)
-	if err != nil {
-		return false, "", err
-	}
-	bindsUnreadErr, err := checkLinuxSubstrateBinds(t.root, t)
-	if err != nil {
-		return false, "", err
-	}
-	if rootUnreadErr != nil {
-		return false, "", rootUnreadErr
-	}
-	if bindsUnreadErr != nil {
-		return false, "", bindsUnreadErr
-	}
-	return stageRoot, resolvedWD, nil
+	return stageRoot, stageTargets, rootUnreadErr, nil
 }
 
 // checkOSRootSubstrate verifies that neither t.root (when set) nor any
@@ -1114,26 +1115,35 @@ func harden(policy func(nslinux.Arch) nslinux.SeccompPolicy) error {
 // composeWorld delivers the Strong row's world inside the already
 // privatized mount namespace (docs/specs/sandbox.md, "Root is
 // world-restriction").
-// Under a Root: when Root lacks /proc or /dev (cfg.StageRoot),
-// nslinux.StageRoot overmounts Root with an in-memory tmpfs carrying
-// binds of Root's top-level entries plus empty /proc and /dev
-// mountpoints; every bind — grants and the rendezvous directory — lands
-// on its canonical target in the tree; nslinux.MountSubstrate mounts
-// the read-only /dev pseudo-devices and read-only PID-namespace /proc;
-// the tree is pivoted to "/"; and nslinux.RemountHostReadOnly remounts
-// the pivoted mount namespace read-only and nodev throughout (covering
-// "/", staged top-level binds, unstaged Root submounts, and ReadOnly
-// grants and their submounts while keeping ReadWrite grants and
-// RuntimeDir writable and skipping /proc, /dev, autofs, covered mounts,
-// and other-user-barred submounts). The tree on disk is never written:
-// staging and pivot write nothing into Root, and the binds land on
-// entries the caller placed.
+// Under a Root: when Root lacks /proc or /dev or carries missing
+// targeted grant mountpoints (cfg.StageRoot), nslinux.StageRoot
+// overmounts Root with an in-memory tmpfs carrying binds of Root's
+// entries (recursively expanding only existing ancestor directories of
+// missing targets), synthesized skeleton directories and mountpoint
+// stubs, plus empty /proc and /dev mountpoints; every bind — grants and
+// the rendezvous directory — lands on its canonical target in the tree;
+// nslinux.MountSubstrate mounts the read-only /dev pseudo-devices and
+// read-only PID-namespace /proc; the tree is pivoted to "/"; and
+// nslinux.RemountHostReadOnly remounts the pivoted mount namespace
+// read-only and nodev throughout (covering "/", staged skeleton dirs
+// and Root binds, unstaged Root submounts, and ReadOnly grants and
+// their submounts while keeping ReadWrite grants and RuntimeDir
+// writable and skipping /proc, /dev, autofs, covered mounts, and
+// other-user-barred submounts). The tree on disk is never written:
+// staging and pivot write nothing into Root.
 // Without a Root: writable binds (ReadWrite grants and RuntimeDir) are
 // self-bound at their canonical host targets, the rest of the private
 // host mount tree is remounted read-only and nodev throughout via
 // nslinux.RemountHostReadOnly, and nslinux.MountSubstrate("/") mounts
 // the sandbox's own read-only PID-namespace /proc and minimal read-only
 // /dev over "/".
+func isBindRaceErr(err error) bool {
+	return errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ENOTDIR) ||
+		errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.EISDIR)
+}
+
 func composeWorld(cfg initConfig) error {
 	if cfg.Root == "" {
 		var writable []string
@@ -1141,15 +1151,15 @@ func composeWorld(cfg initConfig) error {
 			src := b.hostSource()
 			if b.ReadOnly {
 				if _, err := os.Stat(src); err != nil {
-					if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+					if isBindRaceErr(err) {
 						return intentError{err}
 					}
 					return err
 				}
 				continue
 			}
-			if err := nslinux.BindMount(src, b.Target); err != nil {
-				if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			if err := nslinux.BindMountNoFollowInRoot(src, "/", strings.TrimPrefix(b.Target, "/")); err != nil {
+				if isBindRaceErr(err) {
 					return intentError{err}
 				}
 				return err
@@ -1168,26 +1178,30 @@ func composeWorld(cfg initConfig) error {
 		return nil
 	}
 	if cfg.StageRoot {
-		if err := nslinux.StageRoot(cfg.Root); err != nil {
+		if err := nslinux.StageRoot(cfg.Root, cfg.StageTargets); err != nil {
+			if isBindRaceErr(err) {
+				return intentError{err}
+			}
 			return err
 		}
 	}
 	var writable, readOnly []string
 	for _, b := range cfg.Binds {
-		if err := nslinux.BindMount(b.hostSource(), b.Target); err != nil {
-			// A source or target gone since the parent resolved
-			// it is the intent with nowhere to land, not the
-			// mechanism failing.
-			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
-				return intentError{err}
-			}
-			return err
-		}
 		rel, err := filepath.Rel(cfg.Root, b.Target)
 		if err != nil {
 			return fmt.Errorf("bind target %s: %w", b.Target, err)
 		}
-		pivoted := filepath.Join("/", filepath.ToSlash(rel))
+		relSlash := filepath.ToSlash(rel)
+		if err := nslinux.BindMountNoFollowInRoot(b.hostSource(), cfg.Root, relSlash); err != nil {
+			// A source or target gone or swapped since the parent
+			// resolved it is the intent with nowhere to land, not
+			// the mechanism failing.
+			if isBindRaceErr(err) {
+				return intentError{err}
+			}
+			return err
+		}
+		pivoted := filepath.Join("/", relSlash)
 		if b.ReadOnly {
 			readOnly = append(readOnly, pivoted)
 		} else {
